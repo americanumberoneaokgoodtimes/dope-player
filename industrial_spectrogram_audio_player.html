@@ -1235,7 +1235,7 @@
           const result = new Float32Array(cols * FFT_BINS);
           try {
             // Detect format: read first 12 bytes for RIFF/WAVE signature
-            const headerSlice = await file.slice(0, 512).arrayBuffer();
+            const headerSlice = await file.slice(0, Math.min(file.size, 65536)).arrayBuffer();
             const sigView = new DataView(headerSlice);
             const isWav = sigView.getUint32(0, false) === 0x52494646 &&  // 'RIFF'
                           sigView.getUint32(8, false) === 0x57415645;    // 'WAVE'
@@ -2006,6 +2006,7 @@
                 els.audioEl.removeEventListener('timeupdate', loopCheck);
                 return;
               }
+              if (state.duration <= 0) return; // VBR MP3: skip loop clamping until duration resolves
               if (els.audioEl.currentTime >= selT1) els.audioEl.currentTime = selT0;
             };
             els.audioEl.addEventListener('timeupdate', loopCheck);
@@ -2441,7 +2442,12 @@
           if (!isFinite(dur) || dur <= 0) {
             dur = 0;
             // Listen for a valid duration once the browser resolves it
+            const _durToken = myLoadToken;
             const onDurChange = () => {
+              if (_durToken !== state.loadToken) {
+                els.audioEl.removeEventListener('durationchange', onDurChange);
+                return;
+              }
               const d = els.audioEl.duration;
               if (isFinite(d) && d > 0) {
                 state.duration = d;
@@ -3308,7 +3314,7 @@
           exitLargeFileMode(); // ensure clean state
           state.largeFileMode = true;
           state.currentFile   = null; // no File object for URL sources
-          ++state.loadToken;
+          const myExtToken = ++state.loadToken;
           try {
             els.badgeLoading.classList.remove('hidden');
             ensureAudioGraph();
@@ -3325,6 +3331,7 @@
               els.audioEl.addEventListener('loadedmetadata', onMeta);
               els.audioEl.addEventListener('error', onError);
             });
+            if (myExtToken !== state.loadToken) return;
             if (!state.mediaSource) {
               state.mediaSource = audioCtx.createMediaElementSource(els.audioEl);
               state.mediaSourceConnected = false;
@@ -3664,6 +3671,12 @@
       }
 
       function updateTimeUI() {
+        // VBR MP3 / unknown duration — show sentinel until browser resolves it
+        if (state.largeFileMode && state.duration === 0) {
+          els.timeDisplay.textContent = '--:--';
+          els.scrubberFill.style.width = '0%';
+          return;
+        }
         const t = getLiveCurrentTime();
         els.timeDisplay.textContent = formatTimecode(t);
         const pct = Math.max(0, Math.min(100, (t / Math.max(0.001, state.duration)) * 100));
