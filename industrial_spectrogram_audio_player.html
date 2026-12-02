@@ -1,0 +1,3321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Resonance — Industrial Spectrogram Audio Player</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Share+Tech+Mono&display=swap" rel="stylesheet" />
+
+  <style>
+    /* =========================================================================
+     * INDUSTRIAL PROCEDURAL BRUSHED STEEL, GUNMETAL & EMBOSSED BRASS THEME
+     * ========================================================================= */
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      color: #e2e8f0;
+      background-color: #090c10;
+    }
+
+    /* Dark carbon/circuit backdrop */
+    .bg-circuit {
+      background-color: #090c10;
+      background-image:
+        radial-gradient(circle at 50% 18%, rgba(34, 211, 238, 0.08), transparent 55%),
+        radial-gradient(circle at 50% 88%, rgba(217, 169, 78, 0.08), transparent 55%),
+        linear-gradient(rgba(255, 255, 255, 0.022) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255, 255, 255, 0.022) 1px, transparent 1px);
+      background-size: 100% 100%, 100% 100%, 24px 24px, 24px 24px;
+    }
+
+    /* Main Hardware Chassis: Zero-clipping 100dvh flex column */
+    .chassis {
+      position: relative;
+      height: 100dvh;
+      max-height: 920px;
+      width: 100%;
+      max-width: 460px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      border-radius: 22px;
+      background:
+        repeating-linear-gradient(
+          90deg,
+          rgba(255, 255, 255, 0.018) 0px,
+          rgba(255, 255, 255, 0.018) 1px,
+          transparent 1px,
+          transparent 3px
+        ),
+        linear-gradient(155deg, #4f5661 0%, #2d333b 22%, #1d2128 52%, #2b3139 82%, #181c22 100%);
+      border: 2px solid #967b48;
+      box-shadow:
+        0 20px 55px rgba(0, 0, 0, 0.94),
+        0 0 0 1px #12161c,
+        0 0 0 3px #3a414c,
+        inset 0 2px 3px rgba(255, 255, 255, 0.34),
+        inset 0 -3px 6px rgba(0, 0, 0, 0.88),
+        inset 0 0 0 2px rgba(204, 168, 96, 0.32);
+    }
+
+    /* Machined Hex Corner Rivets */
+    .rivet {
+      width: 9px;
+      height: 9px;
+      border-radius: 9999px;
+      background: radial-gradient(circle at 32% 30%, #e5e7eb 0%, #8b95a3 42%, #3a414c 82%, #181c22 100%);
+      box-shadow:
+        0 1px 2px rgba(0, 0, 0, 0.95),
+        inset 0 1px 1px rgba(255, 255, 255, 0.78);
+      pointer-events: none;
+      z-index: 30;
+    }
+    .rivet::after {
+      content: '';
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: 5px;
+      height: 1.5px;
+      background: rgba(15, 20, 26, 0.78);
+      transform: translate(-50%, -50%) rotate(-35deg);
+      border-radius: 1px;
+    }
+    .rivet-sm {
+      width: 6px;
+      height: 6px;
+    }
+    .rivet-sm::after {
+      width: 3.5px;
+      height: 1px;
+    }
+
+    /* Top Filename Chamfered Embossed Metallic Bezel */
+    .bezel-filename {
+      background: linear-gradient(180deg, #767f8c 0%, #4b535e 18%, #2d323a 82%, #1b1f25 100%);
+      border: 1.5px solid #b89654;
+      border-radius: 12px;
+      box-shadow:
+        0 3px 8px rgba(0, 0, 0, 0.8),
+        inset 0 1.5px 1.5px rgba(255, 255, 255, 0.42),
+        inset 0 -2px 3px rgba(0, 0, 0, 0.75);
+    }
+
+    /* Recessed Dark Glass LCD Display Cavity */
+    .lcd-inset {
+      background: linear-gradient(180deg, #04080d 0%, #09141d 48%, #04080d 100%);
+      border: 1px solid rgba(196, 162, 92, 0.55);
+      box-shadow:
+        inset 0 3px 8px rgba(0, 0, 0, 0.96),
+        inset 0 0 12px rgba(34, 211, 238, 0.14),
+        0 1px 0 rgba(255, 255, 255, 0.16);
+    }
+
+    /* Glowing Cyan Monospace LCD Typography */
+    .lcd-text {
+      font-family: 'Share Tech Mono', monospace;
+      color: #a5f3fc;
+      text-shadow: 0 0 8px rgba(34, 211, 238, 0.68), 0 0 2px rgba(255, 255, 255, 0.35);
+    }
+
+    /* Thick Embossed Riveted Spectrogram Bezel */
+    .bezel-spectrogram {
+      background: linear-gradient(145deg, #69727f 0%, #3b424d 24%, #252a32 76%, #454d58 100%);
+      border: 1.5px solid #ab8c50;
+      border-radius: 13px;
+      padding: 6px;
+      box-shadow:
+        0 4px 10px rgba(0, 0, 0, 0.85),
+        inset 0 1.5px 2px rgba(255, 255, 255, 0.36),
+        inset 0 -2px 4px rgba(0, 0, 0, 0.82);
+    }
+    .spectrogram-glass {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      border-radius: 8px;
+      overflow: hidden;
+      background: #04070b;
+      border: 1px solid #10151c;
+      box-shadow:
+        inset 0 0 14px rgba(0, 0, 0, 0.95),
+        inset 0 2px 6px rgba(0, 0, 0, 0.9);
+    }
+
+    /* Right Column: Embossed Dual Vertical Fader Rack */
+    .fader-rack {
+      width: 126px;
+      flex-shrink: 0;
+      border-radius: 13px;
+      background:
+        repeating-linear-gradient(
+          180deg,
+          rgba(255, 255, 255, 0.02) 0px,
+          rgba(255, 255, 255, 0.02) 1px,
+          transparent 1px,
+          transparent 3px
+        ),
+        linear-gradient(160deg, #606875 0%, #353b44 35%, #232830 80%, #3c434e 100%);
+      border: 1.5px solid #ab8c50;
+      box-shadow:
+        0 4px 10px rgba(0, 0, 0, 0.82),
+        inset 0 1.5px 2px rgba(255, 255, 255, 0.35),
+        inset 0 -2px 4px rgba(0, 0, 0, 0.85);
+    }
+
+    /* Engraved Fader Scale Ticks Backdrop */
+    .fader-track-plate {
+      background:
+        repeating-linear-gradient(
+          180deg,
+          rgba(218, 192, 132, 0.34) 0px,
+          rgba(218, 192, 132, 0.34) 1px,
+          transparent 1px,
+          transparent 10px
+        ),
+        linear-gradient(90deg, #272c33 0%, #444c57 50%, #242930 100%);
+      border: 1px solid #6b7482;
+      border-radius: 8px;
+      box-shadow:
+        inset 0 2px 4px rgba(0, 0, 0, 0.82),
+        0 1px 0 rgba(255, 255, 255, 0.22);
+    }
+
+    /* Deep Recessed Vertical Fader Slot */
+    .fader-slot {
+      background: linear-gradient(90deg, #06080b 0%, #161b22 50%, #05070a 100%);
+      border: 1px solid rgba(0, 0, 0, 0.92);
+      box-shadow:
+        inset 0 3px 6px rgba(0, 0, 0, 0.98),
+        0 0 0 1px rgba(255, 255, 255, 0.08);
+    }
+
+    /* Knurled Brass Fader Thumb Knob (Slider 1 - DEPTH) */
+    .thumb-brass {
+      position: relative;
+      width: 100%;
+      height: 36px;
+      z-index: 20;
+      border-radius: 5px;
+      padding: 2px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      align-items: stretch;
+      background: linear-gradient(180deg, #fce8a8 0%, #c89b44 18%, #7a5519 50%, #b88a35 84%, #f2d382 100%);
+      border: 1px solid #fae29c;
+      box-shadow:
+        0 5px 9px rgba(0, 0, 0, 0.94),
+        0 2px 3px rgba(0, 0, 0, 0.85),
+        inset 0 1.5px 1px rgba(255, 250, 224, 0.85),
+        inset 0 -1.5px 2px rgba(58, 36, 6, 0.85);
+    }
+
+    /* Upper & Lower Diamond-Knurled Crosshatch Grip Pads (Brass) */
+    .thumb-brass .knurl-pad {
+      flex: 1;
+      border-radius: 2.5px;
+      background-color: #9e7428;
+      background-image:
+        repeating-linear-gradient(45deg, rgba(255, 244, 198, 0.34) 0px, rgba(255, 244, 198, 0.34) 1.5px, transparent 1.5px, transparent 4px),
+        repeating-linear-gradient(-45deg, rgba(38, 22, 4, 0.56) 0px, rgba(38, 22, 4, 0.56) 1.5px, transparent 1.5px, transparent 4px),
+        linear-gradient(180deg, rgba(255, 242, 196, 0.25) 0%, rgba(0, 0, 0, 0.28) 100%);
+      border: 0.5px solid rgba(68, 44, 10, 0.85);
+      box-shadow: inset 0 1px 1px rgba(255, 244, 200, 0.45);
+    }
+
+    /* Deep Dark Horizontal Center Groove + Amber/Gold Indicator Line */
+    .thumb-brass .thumb-groove {
+      height: 5px;
+      margin: 2px 0;
+      border-radius: 1.5px;
+      background: linear-gradient(180deg, #1b1205 0%, #3a260a 50%, #140d03 100%);
+      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.98), 0 0.5px 0 rgba(255, 242, 195, 0.45);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 3px;
+    }
+    .thumb-brass .thumb-led-line {
+      width: 100%;
+      height: 1.5px;
+      border-radius: 9999px;
+      background: linear-gradient(90deg, #d97706, #fde68a, #d97706);
+      box-shadow: 0 0 4px rgba(251, 191, 36, 0.78);
+    }
+
+    /* Knurled Brushed Steel/Chrome Fader Thumb Knob (Slider 2 - DENOISE) */
+    .thumb-steel {
+      position: relative;
+      width: 100%;
+      height: 36px;
+      z-index: 20;
+      border-radius: 5px;
+      padding: 2px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      align-items: stretch;
+      background: linear-gradient(180deg, #f1f5f9 0%, #aeb8c4 18%, #596370 50%, #98a3b0 84%, #e2e8f0 100%);
+      border: 1px solid #e2e8f0;
+      box-shadow:
+        0 5px 9px rgba(0, 0, 0, 0.94),
+        0 2px 3px rgba(0, 0, 0, 0.85),
+        inset 0 1.5px 1px rgba(255, 255, 255, 0.9),
+        inset 0 -1.5px 2px rgba(15, 23, 42, 0.85);
+      transition: box-shadow 0.14s ease, border-color 0.14s ease;
+    }
+
+    /* Upper & Lower Diamond-Knurled Crosshatch Grip Pads (Steel) */
+    .thumb-steel .knurl-pad {
+      flex: 1;
+      border-radius: 2.5px;
+      background-color: #7c8796;
+      background-image:
+        repeating-linear-gradient(45deg, rgba(255, 255, 255, 0.36) 0px, rgba(255, 255, 255, 0.36) 1.5px, transparent 1.5px, transparent 4px),
+        repeating-linear-gradient(-45deg, rgba(15, 23, 42, 0.56) 0px, rgba(15, 23, 42, 0.56) 1.5px, transparent 1.5px, transparent 4px),
+        linear-gradient(180deg, rgba(255, 255, 255, 0.25) 0%, rgba(0, 0, 0, 0.3) 100%);
+      border: 0.5px solid rgba(30, 41, 59, 0.85);
+      box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.5);
+    }
+
+    /* Deep Dark Horizontal Center Groove + Proportional Cyan LED Slit */
+    .thumb-steel .thumb-groove {
+      height: 5px;
+      margin: 2px 0;
+      border-radius: 1.5px;
+      background: linear-gradient(180deg, #090d12 0%, #1c2430 50%, #070a0e 100%);
+      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.98), 0 0.5px 0 rgba(255, 255, 255, 0.4);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 3px;
+    }
+    .thumb-steel .thumb-led-line {
+      width: 100%;
+      height: 2px;
+      border-radius: 9999px;
+      background: #1e293b;
+      box-shadow: none;
+      transition: background 0.1s ease, box-shadow 0.1s ease;
+    }
+    .thumb-steel.is-denoise-active {
+      border-color: #67e8f9;
+      box-shadow:
+        0 0 10px rgba(34, 211, 238, 0.58),
+        0 5px 9px rgba(0, 0, 0, 0.94),
+        inset 0 1.5px 1px rgba(255, 255, 255, 0.92),
+        inset 0 0 6px rgba(34, 211, 238, 0.28);
+    }
+
+    /* Knurled Dark Titanium Fader Thumb (Slider 3 — SPEED) */
+    .thumb-speed {
+      position: relative;
+      width: 100%;
+      height: 36px;
+      z-index: 20;
+      border-radius: 5px;
+      padding: 2px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      align-items: stretch;
+      background: linear-gradient(180deg, #6b7684 0%, #3d4654 18%, #1e2530 50%, #3a4252 84%, #62707e 100%);
+      border: 1px solid #94a3b8;
+      box-shadow:
+        0 5px 9px rgba(0, 0, 0, 0.94),
+        0 2px 3px rgba(0, 0, 0, 0.85),
+        inset 0 1.5px 1px rgba(255, 255, 255, 0.72),
+        inset 0 -1.5px 2px rgba(0, 10, 20, 0.85);
+      transition: box-shadow 0.14s ease, border-color 0.14s ease;
+    }
+    .thumb-speed .knurl-pad {
+      flex: 1;
+      border-radius: 2.5px;
+      background-color: #2e3a46;
+      background-image:
+        repeating-linear-gradient(45deg, rgba(255, 255, 255, 0.28) 0px, rgba(255, 255, 255, 0.28) 1.5px, transparent 1.5px, transparent 4px),
+        repeating-linear-gradient(-45deg, rgba(0, 0, 0, 0.56) 0px, rgba(0, 0, 0, 0.56) 1.5px, transparent 1.5px, transparent 4px),
+        linear-gradient(180deg, rgba(255, 255, 255, 0.18) 0%, rgba(0, 0, 0, 0.32) 100%);
+      border: 0.5px solid rgba(10, 20, 30, 0.85);
+      box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.35);
+    }
+    .thumb-speed .thumb-groove {
+      height: 5px;
+      margin: 2px 0;
+      border-radius: 1.5px;
+      background: linear-gradient(180deg, #060a0e 0%, #0e1620 50%, #04070a 100%);
+      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.98), 0 0.5px 0 rgba(255, 255, 255, 0.28);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 3px;
+    }
+    .thumb-speed .thumb-led-line {
+      width: 100%;
+      height: 2px;
+      border-radius: 9999px;
+      background: linear-gradient(90deg, #16a34a, #4ade80, #16a34a);
+      box-shadow: 0 0 4px rgba(74, 222, 128, 0.42);
+      transition: background 0.12s ease, box-shadow 0.12s ease;
+    }
+
+    /* Chamfered Oval Timestamp Bezel */
+    .bezel-time {
+      background: linear-gradient(180deg, #828c99 0%, #4e5662 18%, #282d35 82%, #191d23 100%);
+      border: 1.5px solid #c29f58;
+      border-radius: 9999px;
+      box-shadow:
+        0 3px 8px rgba(0, 0, 0, 0.85),
+        inset 0 1.5px 2px rgba(255, 255, 255, 0.45),
+        inset 0 -2px 4px rgba(0, 0, 0, 0.8);
+    }
+
+    /* Recessed Horizontal Segmented LED Meter Housing */
+    .led-housing {
+      position: relative;
+      background: linear-gradient(180deg, #13171d 0%, #090c10 100%);
+      border: 1px solid #8a7346;
+      border-radius: 6px;
+      box-shadow:
+        inset 0 2px 4px rgba(0, 0, 0, 0.95),
+        0 1px 0 rgba(255, 255, 255, 0.22);
+      overflow: hidden;
+    }
+
+    /* Segmented LED Mask Overlay */
+    .led-segments-mask {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background: repeating-linear-gradient(
+        90deg,
+        transparent 0px,
+        transparent 5px,
+        rgba(8, 11, 16, 0.82) 5px,
+        rgba(8, 11, 16, 0.82) 7px
+      );
+      z-index: 2;
+    }
+
+    /* Recessed Transport Button Bay */
+    .transport-bay {
+      background: linear-gradient(180deg, #1c2128 0%, #2a3039 50%, #171b21 100%);
+      border: 1.5px solid #8a7346;
+      border-radius: 13px;
+      box-shadow:
+        inset 0 3px 7px rgba(0, 0, 0, 0.9),
+        0 1px 0 rgba(255, 255, 255, 0.2);
+    }
+
+    /* 3D Skeuomorphic Layered Transport Buttons (Socket -> Brass Rim -> Inner Groove -> Brushed-Steel Keycap) */
+    .hw-btn {
+      position: relative;
+      padding: 2.5px;
+      border-radius: 11px;
+      background: linear-gradient(180deg, #07090d 0%, #151a22 100%);
+      box-shadow:
+        inset 0 2.5px 5px rgba(0, 0, 0, 0.98),
+        0 1px 0 rgba(255, 255, 255, 0.16);
+      transition: filter 0.12s ease;
+    }
+
+    /* Thick Chamfered Brushed-Brass/Gold Perimeter Trim Ring */
+    .hw-btn-rim {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      padding: 3px;
+      border-radius: 9px;
+      background: linear-gradient(145deg, #f3da96 0%, #b89248 28%, #5e4418 68%, #d2ab5c 100%);
+      box-shadow:
+        0 2px 4px rgba(0, 0, 0, 0.92),
+        inset 0 1.5px 1px rgba(255, 249, 224, 0.78),
+        inset 0 -1.5px 2px rgba(42, 28, 6, 0.85);
+      transition: box-shadow 0.14s ease, background 0.14s ease;
+    }
+    .hw-btn:hover .hw-btn-rim {
+      background: linear-gradient(145deg, #fae4a8 0%, #c9a152 28%, #6e501c 68%, #e2bc6d 100%);
+    }
+
+    /* Dark Inner Groove Separating Brass Rim from Steel Keycap (Houses Active LED Halo) */
+    .hw-btn-groove {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      padding: 2px;
+      border-radius: 6.5px;
+      background: #0b0e14;
+      box-shadow: inset 0 1.5px 3px rgba(0, 0, 0, 0.96);
+      transition: background 0.14s ease, box-shadow 0.14s ease;
+    }
+
+    /* Inner Raised Brushed-Steel Keycap (Normal State) */
+    .hw-btn-cap {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      border-radius: 5px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      background:
+        repeating-linear-gradient(
+          0deg,
+          rgba(255, 255, 255, 0.036) 0px,
+          rgba(255, 255, 255, 0.036) 1px,
+          transparent 1px,
+          transparent 2.5px
+        ),
+        linear-gradient(145deg, #98a2b0 0%, #636d7c 22%, #3d4551 64%, #252b34 100%);
+      border-top: 1.5px solid rgba(255, 255, 255, 0.62);
+      border-left: 1.5px solid rgba(255, 255, 255, 0.38);
+      border-right: 1.5px solid rgba(8, 12, 18, 0.85);
+      border-bottom: 1.5px solid rgba(4, 7, 11, 0.95);
+      box-shadow:
+        0 2px 4px rgba(0, 0, 0, 0.9),
+        inset 0 1.5px 2px rgba(255, 255, 255, 0.36),
+        inset 0 -2px 4px rgba(0, 0, 0, 0.76);
+      transition: transform 0.06s ease, box-shadow 0.07s ease, background 0.08s ease;
+    }
+
+    /* Subtle Top Specular Sheen Across Keycap */
+    .hw-btn-cap::before {
+      content: '';
+      position: absolute;
+      inset: 0 0 52% 0;
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0.02) 100%);
+      pointer-events: none;
+    }
+
+    /* Pressed State: Physically Recessed Keycap & Dimmer Rim */
+    .hw-btn.is-pressed .hw-btn-rim,
+    .hw-btn:active .hw-btn-rim {
+      background: linear-gradient(145deg, #a88743 0%, #7d6028 35%, #463210 75%, #8f6f31 100%);
+    }
+    .hw-btn.is-pressed .hw-btn-cap,
+    .hw-btn:active .hw-btn-cap {
+      transform: translateY(1.5px) scale(0.95);
+      background:
+        repeating-linear-gradient(
+          0deg,
+          rgba(255, 255, 255, 0.018) 0px,
+          rgba(255, 255, 255, 0.018) 1px,
+          transparent 1px,
+          transparent 2.5px
+        ),
+        linear-gradient(155deg, #21262e 0%, #303741 55%, #404854 100%);
+      border-top: 1.5px solid rgba(0, 0, 0, 0.88);
+      border-left: 1.5px solid rgba(0, 0, 0, 0.78);
+      border-right: 1px solid rgba(255, 255, 255, 0.14);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.2);
+      box-shadow:
+        0 0.5px 1px rgba(0, 0, 0, 0.92),
+        inset 0 3px 7px rgba(0, 0, 0, 0.96),
+        inset 0 -1px 2px rgba(255, 255, 255, 0.1);
+    }
+    .hw-btn.is-pressed .hw-btn-cap::before,
+    .hw-btn:active .hw-btn-cap::before {
+      opacity: 0.15;
+    }
+
+    /* Active Neon LED Perimeter Halo Framing the Entire Keycap Inside the Brass Rim */
+    .hw-btn.is-active-green .hw-btn-groove {
+      background: linear-gradient(145deg, #bbf7d0 0%, #22c55e 45%, #16a34a 100%);
+      box-shadow:
+        0 0 10px rgba(74, 222, 128, 0.95),
+        0 0 4px rgba(34, 197, 94, 1),
+        inset 0 0 4px rgba(255, 255, 255, 0.85);
+    }
+    .hw-btn.is-active-green .hw-btn-cap {
+      box-shadow:
+        inset 0 0 11px rgba(34, 197, 94, 0.42),
+        inset 0 1.5px 2px rgba(187, 247, 208, 0.4),
+        inset 0 -2px 4px rgba(0, 0, 0, 0.8);
+    }
+
+    .hw-btn.is-active-cyan .hw-btn-groove {
+      background: linear-gradient(145deg, #cffafe 0%, #22d3ee 45%, #06b6d4 100%);
+      box-shadow:
+        0 0 10px rgba(34, 211, 238, 0.95),
+        0 0 4px rgba(6, 182, 212, 1),
+        inset 0 0 4px rgba(255, 255, 255, 0.85);
+    }
+    .hw-btn.is-active-cyan .hw-btn-cap {
+      box-shadow:
+        inset 0 0 11px rgba(34, 211, 238, 0.42),
+        inset 0 1.5px 2px rgba(207, 250, 254, 0.4),
+        inset 0 -2px 4px rgba(0, 0, 0, 0.8);
+    }
+
+    .hw-btn.is-active-red .hw-btn-groove {
+      background: linear-gradient(145deg, #fecaca 0%, #ef4444 45%, #dc2626 100%);
+      box-shadow:
+        0 0 10px rgba(248, 113, 113, 0.95),
+        0 0 4px rgba(239, 68, 68, 1),
+        inset 0 0 4px rgba(255, 255, 255, 0.85);
+    }
+    .hw-btn.is-active-red .hw-btn-cap {
+      box-shadow:
+        inset 0 0 11px rgba(239, 68, 68, 0.44),
+        inset 0 1.5px 2px rgba(254, 202, 202, 0.4),
+        inset 0 -2px 4px rgba(0, 0, 0, 0.8);
+    }
+
+    /* Mode Pill Etched Into Button 3 Keycap */
+    .mode-badge {
+      background: linear-gradient(180deg, #10141b 0%, #1c222c 100%);
+      border: 0.5px solid rgba(181, 148, 84, 0.55);
+      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.9);
+      padding: 0.5px 3px;
+      border-radius: 3px;
+    }
+
+    /* Integrated Metallic DIR Pill Button */
+    .hw-mini-btn {
+      background: linear-gradient(180deg, #66707e 0%, #3a414b 45%, #252a32 100%);
+      border: 1px solid #c29f58;
+      box-shadow:
+        0 1.5px 3px rgba(0, 0, 0, 0.85),
+        inset 0 1px 1px rgba(255, 255, 255, 0.35);
+    }
+    .hw-mini-btn:active {
+      transform: translateY(1px);
+      box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.9);
+    }
+
+    /* Bottom Chassis Ambient Glow */
+    .chassis-underglow {
+      height: 3px;
+      width: 46%;
+      margin: 0 auto;
+      border-radius: 9999px;
+      background: linear-gradient(90deg, transparent, #ef4444 25%, #fca5a5 50%, #ef4444 75%, transparent);
+      box-shadow: 0 0 12px rgba(239, 68, 68, 0.88);
+    }
+
+    /* Prevent browser scroll/zoom interference on touch controls */
+    .touch-lock {
+      touch-action: none;
+    }
+  </style>
+</head>
+<body class="bg-circuit flex items-center justify-center p-1 sm:p-2">
+
+  <!-- Shared SVG Metallic Gradients & 3D Emboss/LED Glow Filters for Transport Icons -->
+  <svg width="0" height="0" class="absolute pointer-events-none" aria-hidden="true">
+    <defs>
+      <!-- Brushed Steel Embossed Icon Fill (Normal) -->
+      <linearGradient id="iconSteelGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="#f8fafc" />
+        <stop offset="32%" stop-color="#cbd5e1" />
+        <stop offset="68%" stop-color="#64748b" />
+        <stop offset="100%" stop-color="#94a3b8" />
+      </linearGradient>
+      <!-- Recessed Steel Icon Fill (Pressed) -->
+      <linearGradient id="iconSteelPressed" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="#94a3b8" />
+        <stop offset="50%" stop-color="#64748b" />
+        <stop offset="100%" stop-color="#475569" />
+      </linearGradient>
+      <!-- Backlit LED Active Icon Gradients -->
+      <linearGradient id="iconGreenGlow" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="#ecfdf5" />
+        <stop offset="45%" stop-color="#4ade80" />
+        <stop offset="100%" stop-color="#16a34a" />
+      </linearGradient>
+      <linearGradient id="iconCyanGlow" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="#ecfeff" />
+        <stop offset="45%" stop-color="#22d3ee" />
+        <stop offset="100%" stop-color="#0891b2" />
+      </linearGradient>
+      <linearGradient id="iconRedGlow" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="#fef2f2" />
+        <stop offset="45%" stop-color="#f87171" />
+        <stop offset="100%" stop-color="#dc2626" />
+      </linearGradient>
+      <linearGradient id="iconAmberGlow" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="#fffbeb" />
+        <stop offset="45%" stop-color="#fbbf24" />
+        <stop offset="100%" stop-color="#d97706" />
+      </linearGradient>
+
+      <!-- Physical Stamped/Embossed 3D Metallic Drop-Shadow Filter -->
+      <filter id="emboss3d" x="-25%" y="-25%" width="150%" height="150%">
+        <feDropShadow dx="0" dy="1.2" stdDeviation="0.8" flood-color="#020617" flood-opacity="0.92" />
+      </filter>
+      <!-- Backlit LED Glow Filters -->
+      <filter id="ledGlowGreen" x="-35%" y="-35%" width="170%" height="170%">
+        <feDropShadow dx="0" dy="0" stdDeviation="1.8" flood-color="#4ade80" flood-opacity="0.95" />
+      </filter>
+      <filter id="ledGlowCyan" x="-35%" y="-35%" width="170%" height="170%">
+        <feDropShadow dx="0" dy="0" stdDeviation="1.8" flood-color="#22d3ee" flood-opacity="0.95" />
+      </filter>
+      <filter id="ledGlowRed" x="-35%" y="-35%" width="170%" height="170%">
+        <feDropShadow dx="0" dy="0" stdDeviation="1.8" flood-color="#f87171" flood-opacity="0.95" />
+      </filter>
+      <filter id="ledGlowAmber" x="-35%" y="-35%" width="170%" height="170%">
+        <feDropShadow dx="0" dy="0" stdDeviation="1.8" flood-color="#fbbf24" flood-opacity="0.95" />
+      </filter>
+    </defs>
+  </svg>
+
+  <!-- Hidden Multi-File Audio & Directory Pickers -->
+  <input id="audioFileInput" type="file" multiple accept=".wav,.ogg,.flac,.mp3,.mp4,.m4a,.aiff,.aif,.aac,.opus,audio/*" class="hidden" />
+  <input id="folderInput" type="file" webkitdirectory directory multiple class="hidden" />
+
+  <!-- Drag & Drop Fullscreen Overlay -->
+  <div id="dropOverlay" class="fixed inset-0 z-50 hidden flex-col items-center justify-center p-6 text-center bg-slate-950/80 backdrop-blur-sm pointer-events-none">
+    <div class="border-2 border-dashed border-cyan-400 rounded-2xl p-7 max-w-xs w-full bg-slate-900/95 shadow-2xl">
+      <div class="text-cyan-300 text-3xl mb-2">⬇</div>
+      <div class="font-semibold text-base text-white">Drop Audio File(s) or Folder</div>
+      <p class="text-xs text-slate-300 mt-1.5 leading-relaxed">
+        WAV, OGG, FLAC, MP3, MP4, M4A, AIFF, AAC &amp; OPUS.<br />
+        Drop a folder to mount and auto-play the directory.
+      </p>
+    </div>
+  </div>
+
+  <!-- Non-blocking Hardware Toast Notification (Never uses alert/confirm) -->
+  <div id="toast" class="fixed top-4 left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 rounded-lg bg-slate-950/95 border border-amber-400/60 text-[11px] font-mono text-cyan-100 shadow-2xl opacity-0 pointer-events-none transition-opacity duration-200 whitespace-nowrap">
+    Ready
+  </div>
+
+  <!-- =========================================================================
+   * MAIN PROCEDURAL BRUSHED STEEL & EMBOSSED BRASS AUDIO PLAYER CHASSIS
+   * ========================================================================= -->
+  <main id="chassis" class="chassis p-2.5 sm:p-3 gap-2">
+    <!-- Decorative Outer Chassis Corner Hex Rivets -->
+    <div class="rivet absolute top-1.5 left-1.5"></div>
+    <div class="rivet absolute top-1.5 right-1.5"></div>
+    <div class="rivet absolute bottom-1.5 left-1.5"></div>
+    <div class="rivet absolute bottom-1.5 right-1.5"></div>
+
+    <!-- =======================================================================
+     * 1. TOP FILENAME PLATE BEZEL (Uppercase LCD + Track Badge + DIR Button)
+     * ======================================================================= -->
+    <section class="relative flex-shrink-0 w-full h-[46px] sm:h-[50px] bezel-filename p-1.5 flex items-center">
+      <!-- Plate Corner Rivets -->
+      <div class="rivet rivet-sm absolute top-1 left-1"></div>
+      <div class="rivet rivet-sm absolute top-1 right-1"></div>
+      <div class="rivet rivet-sm absolute bottom-1 left-1"></div>
+      <div class="rivet rivet-sm absolute bottom-1 right-1"></div>
+
+      <!-- Inner Recessed LCD Plate -->
+      <div class="lcd-inset w-full h-full rounded-lg px-2.5 flex items-center justify-between gap-2 overflow-hidden">
+        <span id="filenameDisplay" class="lcd-text text-[12.5px] sm:text-[14.5px] font-bold truncate tracking-wider">
+          01_RESONANCE_LAB.WAV
+        </span>
+        <div class="shrink-0 flex items-center gap-1.5">
+          <span id="trackIndexBadge" class="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-cyan-950/75 border border-cyan-500/35 text-cyan-200/90 leading-none">
+            1/5
+          </span>
+          <button id="btnMountFolder" type="button" title="Mount Entire Audio Folder" class="hw-mini-btn px-2 py-0.5 rounded text-[10px] font-mono font-bold text-amber-200 tracking-wider cursor-pointer transition hover:text-white">
+            DIR
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- =======================================================================
+     * 2. MAIN DISPLAY AREA (Left: Spectrogram Window, Right: Dual Fader Rack)
+     * ======================================================================= -->
+    <section class="flex-1 min-h-0 flex items-stretch gap-1.5 w-full">
+
+      <!-- LEFT COLUMN: RECESSED SPECTROGRAM WINDOW -->
+      <div class="flex-1 min-w-0 flex flex-col">
+        <div class="relative flex-1 min-h-0 w-full bezel-spectrogram">
+          <!-- Spectrogram Bezel Corner Rivets -->
+          <div class="rivet rivet-sm absolute top-1 left-1"></div>
+          <div class="rivet rivet-sm absolute top-1 right-1"></div>
+          <div class="rivet rivet-sm absolute bottom-1 left-1"></div>
+          <div class="rivet rivet-sm absolute bottom-1 right-1"></div>
+
+          <!-- Recessed Dark Glass Spectrogram Viewport -->
+          <div id="spectrogramShell" class="spectrogram-glass">
+            <!-- On-Demand 1024-pt Radix-2 FFT Canvas -->
+            <canvas id="spectrogramCanvas" class="touch-lock block w-full h-full cursor-crosshair"></canvas>
+            <!-- Overlay Canvas (Playhead, Bandpass Box, Draft Selection) -->
+            <canvas id="overlayCanvas" class="pointer-events-none absolute inset-0 w-full h-full z-10"></canvas>
+            <!-- Large-File Spectrogram Computing Overlay -->
+            <div id="spectrogramComputing" class="hidden pointer-events-none absolute inset-0 z-30 flex items-center justify-center" style="background:rgba(0,0,0,0.55);">
+              <span style="font-family:monospace;font-size:11px;letter-spacing:0.12em;color:#94a3b8;">COMPUTING&hellip;</span>
+            </div>
+
+            <!-- Dynamic Log-Scale Frequency Axis Along Right Edge (100Hz to 24kHz) -->
+            <div id="freqAxisLabels" class="pointer-events-none absolute top-0 bottom-7 right-0 w-12 z-20">
+              <!-- Positioned accurately by log-frequency coordinate -->
+            </div>
+
+            <!-- Top-Left Compact Status Pills -->
+            <div class="absolute top-1.5 left-1.5 right-12 flex flex-wrap items-center gap-1 z-20 pointer-events-none">
+              <span id="badgeLoading" class="hidden text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-950/95 border border-amber-400/80 text-amber-200 shadow">
+                DECODING...
+              </span>
+              <button id="badgeSelection" type="button" class="hidden pointer-events-auto text-[9px] font-mono px-1.5 py-0.5 rounded bg-cyan-950/95 hover:bg-cyan-900 border border-cyan-400/90 text-cyan-100 shadow-[0_0_8px_rgba(34,211,238,0.45)] flex items-center gap-1 cursor-pointer" title="Click to clear bandpass filter & loop">
+                <span id="badgeSelectionText">BANDPASS</span>
+                <span class="text-cyan-300 font-bold">✕</span>
+              </button>
+              <button id="badgeZoomReset" type="button" class="hidden pointer-events-auto text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-900/95 hover:bg-slate-800 border border-amber-400/75 text-amber-200 shadow cursor-pointer" title="Reset X/Y Zoom to 1:1">
+                1:1
+              </button>
+            </div>
+
+            <!-- Bottom Dynamic Time Axis & Mini Overview Scrubber -->
+            <div id="scrubber" class="touch-lock absolute bottom-0 left-0 right-0 h-7 bg-gradient-to-t from-black/95 via-black/80 to-transparent px-1.5 pb-0.5 flex flex-col justify-end cursor-pointer z-20">
+              <!-- Overview Rail -->
+              <div class="relative w-full h-1.5 bg-slate-800/90 rounded-full overflow-hidden border border-slate-600/60">
+                <div id="viewportBar" class="absolute top-0 bottom-0 bg-amber-400/35 border-x border-amber-300/85" style="left: 0%; width: 100%;"></div>
+                <div id="scrubberFill" class="absolute top-0 bottom-0 left-0 bg-cyan-400/90 rounded-full" style="width: 0%;"></div>
+              </div>
+              <!-- Dynamic Time Axis Ticks -->
+              <div class="flex justify-between text-[8.5px] font-mono text-slate-200/95 mt-0.5 leading-none">
+                <span id="tick0">0:00</span>
+                <span id="tick1">0:04</span>
+                <span id="tick2">0:08</span>
+                <span id="tick3">0:12</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- RIGHT COLUMN: EMBOSSED DUAL VERTICAL FADER RACK -->
+      <aside class="fader-rack relative p-1.5 flex flex-col items-center justify-between gap-1.5">
+        <!-- Rack Corner Rivets -->
+        <div class="rivet rivet-sm absolute top-1 left-1"></div>
+        <div class="rivet rivet-sm absolute top-1 right-1"></div>
+        <div class="rivet rivet-sm absolute bottom-1 left-1"></div>
+        <div class="rivet rivet-sm absolute bottom-1 right-1"></div>
+
+        <!-- Top Glowing Red Peak Strip -->
+        <div class="w-full px-1 pt-1">
+          <div class="led-housing w-full h-2.5 p-[1px]" title="Master Output Peak Strip">
+            <div class="led-segments-mask"></div>
+            <div id="rackPeakLed" class="h-full rounded-sm bg-gradient-to-r from-red-700 via-red-500 to-amber-300 shadow-[0_0_6px_rgba(239,68,68,0.85)] transition-[width] duration-75" style="width: 12%;"></div>
+          </div>
+        </div>
+
+        <!-- Side-by-Side Vertical Faders -->
+        <div class="flex-1 min-h-0 w-full flex items-stretch justify-between gap-1">
+          <!-- SLIDER 1 (LEFT): DEPTH / CONTRAST / THRESHOLD (-42dB to -114dB) -->
+          <div class="flex-1 min-w-0 flex flex-col items-center h-full">
+            <div id="faderDepth" class="touch-lock relative flex-1 min-h-0 w-full flex items-center justify-center cursor-ns-resize" title="Spectrogram Depth / Contrast / Threshold (Double-click to reset)">
+              <div class="fader-track-plate absolute inset-y-0 w-[92%] flex items-center justify-center">
+                <div class="fader-slot w-2 h-[88%] rounded-full"></div>
+              </div>
+              <div id="thumbDepthWrap" class="absolute left-1/2 -translate-x-1/2 -translate-y-1/2 w-[96%] h-[38px] z-20 pointer-events-none flex items-center justify-center" style="top: 46%;">
+                <div class="thumb-brass">
+                  <div class="knurl-pad"></div>
+                  <div class="thumb-groove"><div class="thumb-led-line"></div></div>
+                  <div class="knurl-pad"></div>
+                </div>
+              </div>
+            </div>
+            <div class="text-[8px] font-mono text-center leading-tight mt-1">
+              <div class="text-slate-200 font-semibold tracking-tight">DEPTH</div>
+              <div id="valDepth" class="text-amber-300">-82dB</div>
+            </div>
+          </div>
+
+          <!-- SLIDER 2 (CENTRE): DENOISE (Real-time Wind, Rumble & Room Noise Suppression) -->
+          <div class="flex-1 min-w-0 flex flex-col items-center h-full">
+            <div id="faderDenoise" class="touch-lock relative flex-1 min-h-0 w-full flex items-center justify-center cursor-ns-resize" title="Real-Time Audio Denoise (Bottom = OFF, Top = 100% Max Suppression; Double-click to turn OFF)">
+              <div class="fader-track-plate absolute inset-y-0 w-[92%] flex items-center justify-center">
+                <div class="fader-slot w-2 h-[88%] rounded-full"></div>
+              </div>
+              <div id="thumbDenoiseWrap" class="absolute left-1/2 -translate-x-1/2 -translate-y-1/2 w-[96%] h-[38px] z-20 pointer-events-none flex items-center justify-center" style="top: 88%;">
+                <div id="thumbDenoiseKnob" class="thumb-steel">
+                  <div class="knurl-pad"></div>
+                  <div class="thumb-groove"><div id="thumbDenoiseLed" class="thumb-led-line"></div></div>
+                  <div class="knurl-pad"></div>
+                </div>
+              </div>
+            </div>
+            <div class="text-[8px] font-mono text-center leading-tight mt-1">
+              <div class="text-slate-200 font-semibold tracking-tight">DENOISE</div>
+              <div id="valDenoise" class="text-slate-400">OFF</div>
+            </div>
+          </div>
+
+          <!-- SLIDER 3 (RIGHT): SPEED (0.5× to 2×, centre = 1× normal; Double-click to reset) -->
+          <div class="flex-1 min-w-0 flex flex-col items-center h-full">
+            <div id="faderSpeed" class="touch-lock relative flex-1 min-h-0 w-full flex items-center justify-center cursor-ns-resize" title="Playback Speed — 0.50× (bottom) to 2.00× (top). Centre = 1× normal. Double-click to reset.">
+              <div class="fader-track-plate absolute inset-y-0 w-[92%] flex items-center justify-center">
+                <div class="fader-slot w-2 h-[88%] rounded-full"></div>
+              </div>
+              <div id="thumbSpeedWrap" class="absolute left-1/2 -translate-x-1/2 -translate-y-1/2 w-[96%] h-[38px] z-20 pointer-events-none flex items-center justify-center" style="top: 50%;">
+                <div class="thumb-speed">
+                  <div class="knurl-pad"></div>
+                  <div class="thumb-groove"><div id="thumbSpeedLed" class="thumb-led-line"></div></div>
+                  <div class="knurl-pad"></div>
+                </div>
+              </div>
+            </div>
+            <div class="text-[8px] font-mono text-center leading-tight mt-1">
+              <div class="text-slate-200 font-semibold tracking-tight">SPEED</div>
+              <div id="valSpeed" class="text-slate-400">1×</div>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </section>
+
+    <!-- =======================================================================
+     * 3. MIDDLE STATUS & TIMESTAMP ROW (3-Column Hardware Deck)
+     *    [Left: Red VOL % + Yellow DIR Depth] [Center: Timecode] [Right: Cyan L/R]
+     * ======================================================================= -->
+    <section class="flex-shrink-0 w-full flex items-center justify-between gap-1.5">
+
+      <!-- LEFT SIDE: RED VOLUME BAR (TOP) & YELLOW DIRECTORY DEPTH BAR (BOTTOM) -->
+      <div class="w-[27%] min-w-[92px] flex flex-col gap-1">
+        <!-- TOP LEFT — RED BAR: System/Player Volume_Level % (Interactive) -->
+        <div class="flex flex-col gap-[1px]">
+          <div class="flex items-center justify-between px-0.5 text-[8px] font-mono leading-none">
+            <span class="text-red-300/95 font-bold tracking-wider">VOL</span>
+            <span id="volPctLabel" class="text-red-200 font-semibold">80%</span>
+          </div>
+          <div id="volBarControl" class="touch-lock led-housing w-full h-3.5 p-[1.5px] cursor-ew-resize" title="Volume Level % — Drag to adjust (or bridge via window.setSystemVolume)">
+            <div class="led-segments-mask"></div>
+            <div id="volBarFill" class="h-full rounded-[3px] bg-gradient-to-r from-red-700 via-red-500 to-rose-400 shadow-[0_0_8px_rgba(239,68,68,0.9)] transition-[width] duration-75" style="width: 80%;"></div>
+          </div>
+        </div>
+
+        <!-- BOTTOM LEFT — YELLOW BAR: Current File Depth in Directory -->
+        <div class="flex flex-col gap-[1px]">
+          <div class="flex items-center justify-between px-0.5 text-[8px] font-mono leading-none">
+            <span class="text-amber-300/95 font-bold tracking-wider">DIR</span>
+            <span id="dirDepthLabel" class="text-amber-200 font-semibold">1/5</span>
+          </div>
+          <div id="dirBarControl" class="led-housing w-full h-3.5 p-[1.5px]" title="Current File Position / Total Files in Directory">
+            <div class="led-segments-mask"></div>
+            <div id="dirBarFill" class="h-full rounded-[3px] bg-gradient-to-r from-amber-600 via-amber-400 to-yellow-300 shadow-[0_0_8px_rgba(251,191,36,0.9)] transition-[width] duration-150" style="width: 20%;"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- CENTER: CHAMFERED OVAL EMBOSSED TIMESTAMP BEZEL -->
+      <div class="relative flex-1 min-w-0 h-[46px] sm:h-[50px] bezel-time p-1.5 flex items-center justify-center">
+        <div class="lcd-inset w-full h-full rounded-full flex items-center justify-center px-1.5 overflow-hidden">
+          <div id="timeDisplay" class="lcd-text text-[14px] sm:text-[17px] font-bold tracking-wider whitespace-nowrap">
+            (00:00:00.000)
+          </div>
+        </div>
+      </div>
+
+      <!-- RIGHT SIDE: DUAL CYAN LIVE STEREO L/R LEVEL METER BARS -->
+      <div class="w-[24%] min-w-[80px] flex flex-col gap-1">
+        <!-- TOP RIGHT — CYAN BAR (LEFT CHANNEL) -->
+        <div class="flex flex-col gap-[1px]">
+          <div class="flex items-center justify-between px-0.5 text-[8px] font-mono leading-none">
+            <span class="text-cyan-300/95 font-bold">L</span>
+            <span id="meterLLabel" class="text-cyan-200/80">-∞</span>
+          </div>
+          <div class="led-housing w-full h-3.5 p-[1.5px]" title="Live Left Channel Audio Meter">
+            <div class="led-segments-mask"></div>
+            <div id="meterLFill" class="h-full rounded-[3px] bg-gradient-to-r from-cyan-600 via-cyan-400 to-sky-200 shadow-[0_0_8px_rgba(34,211,238,0.85)] transition-[width] duration-50" style="width: 4%;"></div>
+          </div>
+        </div>
+
+        <!-- BOTTOM RIGHT — CYAN BAR (RIGHT CHANNEL) -->
+        <div class="flex flex-col gap-[1px]">
+          <div class="flex items-center justify-between px-0.5 text-[8px] font-mono leading-none">
+            <span class="text-cyan-300/95 font-bold">R</span>
+            <span id="meterRLabel" class="text-cyan-200/80">-∞</span>
+          </div>
+          <div class="led-housing w-full h-3.5 p-[1.5px]" title="Live Right Channel Audio Meter">
+            <div class="led-segments-mask"></div>
+            <div id="meterRFill" class="h-full rounded-[3px] bg-gradient-to-r from-cyan-600 via-cyan-400 to-sky-200 shadow-[0_0_8px_rgba(34,211,238,0.85)] transition-[width] duration-50" style="width: 4%;"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =======================================================================
+     * 4. BOTTOM 7-BUTTON TRANSPORT DECK (7-Column CSS Grid, Zero Clipping)
+     * ======================================================================= -->
+    <section class="relative flex-shrink-0 w-full transport-bay p-1.5">
+      <div id="transportBar" style="display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 5px;" class="w-full">
+        <!-- 7 Beveled Square Metallic Buttons Built via JS -->
+      </div>
+    </section>
+
+    <!-- Bottom Chassis Ambient Glow -->
+    <div class="flex-shrink-0 pt-0.5 pb-0.5">
+      <div class="chassis-underglow"></div>
+    </div>
+  </main>
+
+  <script>
+    (() => {
+      'use strict';
+
+      /* =========================================================================
+       * 1. TRANSPORT BUTTON DEFINITIONS (Left to Right: 1 through 7)
+       * ========================================================================= */
+      const TRANSPORT_DEFS = [
+        {
+          id: 'open',
+          label: 'Open Audio File(s)',
+          activeColor: 'red',
+          svg: '<path d="M12 4.5l7.2 8.2H4.8L12 4.5zm-7.2 10.7h14.4v3.1H4.8v-3.1z"/>'
+        },
+        {
+          id: 'play',
+          label: 'Play / Pause (Space)',
+          activeColor: 'green',
+          svg: '<path d="M7.5 4.8v14.4L19 12 7.5 4.8z"/>'
+        },
+        {
+          id: 'mode',
+          label: 'Cycle Mode: OFF / RPT / SHF',
+          activeColor: 'green',
+          badge: 'OFF',
+          svg: '<path d="M17 2.2l4.2 4-4.2 4V7.4H7.2v3.8H4.8V5h12.2V2.2zm-10 19.6l-4.2-4 4.2-4v2.8h9.8v-3.8h2.4V19H7v2.8z"/>'
+        },
+        {
+          id: 'prev',
+          label: 'Previous Audio File',
+          activeColor: 'cyan',
+          svg: '<path d="M11.6 12l8.4 6.2V5.8L11.6 12zm-8.4 0l8.4 6.2V5.8L3.2 12z"/>'
+        },
+        {
+          id: 'next',
+          label: 'Next Audio File',
+          activeColor: 'cyan',
+          svg: '<path d="M4 18.2L12.4 12 4 5.8v12.4zm8.4 0L20.8 12l-8.4-6.2v12.4z"/>'
+        },
+        {
+          id: 'eq',
+          label: 'Slot 6 (EQ) — Placeholder Toggle',
+          activeColor: 'cyan',
+          placeholder: true,
+          svg: '<rect x="3.2" y="18.2" width="4.6" height="1.9" rx="0.6"/><rect x="3.2" y="15.7" width="4.6" height="1.9" rx="0.6"/><rect x="3.2" y="13.2" width="4.6" height="1.9" rx="0.6"/><rect x="3.2" y="10.7" width="4.6" height="1.9" rx="0.6"/><rect x="3.2" y="8.2" width="4.6" height="1.9" rx="0.6"/><rect x="3.2" y="5.7" width="4.6" height="1.9" rx="0.6"/><rect x="3.2" y="3.2" width="4.6" height="1.9" rx="0.6"/><rect x="9.7" y="18.2" width="4.6" height="1.9" rx="0.6"/><rect x="9.7" y="15.7" width="4.6" height="1.9" rx="0.6"/><rect x="9.7" y="13.2" width="4.6" height="1.9" rx="0.6"/><rect x="16.2" y="18.2" width="4.6" height="1.9" rx="0.6"/><rect x="16.2" y="15.7" width="4.6" height="1.9" rx="0.6"/><rect x="16.2" y="13.2" width="4.6" height="1.9" rx="0.6"/><rect x="16.2" y="10.7" width="4.6" height="1.9" rx="0.6"/>'
+        },
+        {
+          id: 'star',
+          label: 'Slot 7 (Star) — Placeholder Toggle',
+          activeColor: 'cyan',
+          placeholder: true,
+          svg: '<path d="M12 2.8l2.85 5.8 6.4.92-4.63 4.5 1.1 6.38L12 17.38 6.28 20.4l1.1-6.38-4.63-4.5 6.4-.92L12 2.8z"/>'
+        }
+      ];
+
+      const SVG_PLAY    = '<path d="M7.5 4.8v14.4L19 12 7.5 4.8z"/>';
+      const SVG_PAUSE   = '<path d="M6.2 5h4.4v14H6.2V5zm7.2 0h4.4v14h-4.4V5z"/>';
+      const SVG_REPEAT  = '<path d="M17 2.2l4.2 4-4.2 4V7.4H7.2v3.8H4.8V5h12.2V2.2zm-10 19.6l-4.2-4 4.2-4v2.8h9.8v-3.8h2.4V19H7v2.8z"/>';
+      const SVG_SHUFFLE = '<path d="M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"/>';
+
+      /* =========================================================================
+       * 2. FAST 1024-POINT RADIX-2 COOLEY-TUKEY FFT ENGINE (Hann Window)
+       * ========================================================================= */
+      const FFT_SIZE = 1024;
+      const FFT_BINS = FFT_SIZE >> 1; // 512 frequency bins
+      const HANN_WIN = new Float32Array(FFT_SIZE);
+      const BIT_REV  = new Uint16Array(FFT_SIZE);
+      const COS_TBL  = new Float32Array(FFT_BINS);
+      const SIN_TBL  = new Float32Array(FFT_BINS);
+      const fftRe    = new Float32Array(FFT_SIZE);
+      const fftIm    = new Float32Array(FFT_SIZE);
+
+      (function initFFTTables() {
+        const logN = Math.log2(FFT_SIZE);
+        for (let i = 0; i < FFT_SIZE; i++) {
+          HANN_WIN[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (FFT_SIZE - 1)));
+          let rev = 0, x = i;
+          for (let b = 0; b < logN; b++) {
+            rev = (rev << 1) | (x & 1);
+            x >>= 1;
+          }
+          BIT_REV[i] = rev;
+        }
+        for (let i = 0; i < FFT_BINS; i++) {
+          const angle = (-2 * Math.PI * i) / FFT_SIZE;
+          COS_TBL[i] = Math.cos(angle);
+          SIN_TBL[i] = Math.sin(angle);
+        }
+      })();
+
+      function runFFT(re, im) {
+        const n = FFT_SIZE;
+        for (let i = 0; i < n; i++) {
+          const j = BIT_REV[i];
+          if (j > i) {
+            const tr = re[i]; re[i] = re[j]; re[j] = tr;
+            const ti = im[i]; im[i] = im[j]; im[j] = ti;
+          }
+        }
+        for (let size = 2; size <= n; size <<= 1) {
+          const half = size >> 1;
+          const step = n / size;
+          for (let i = 0; i < n; i += size) {
+            let tblIdx = 0;
+            for (let j = i; j < i + half; j++) {
+              const k = j + half;
+              const wr = COS_TBL[tblIdx];
+              const wi = SIN_TBL[tblIdx];
+              const tr = re[k] * wr - im[k] * wi;
+              const ti = re[k] * wi + im[k] * wr;
+              re[k] = re[j] - tr;
+              im[k] = im[j] - ti;
+              re[j] += tr;
+              im[j] += ti;
+              tblIdx += step;
+            }
+          }
+        }
+      }
+
+      /* =========================================================================
+       * 3. HIGH-CONTRAST SPECTRAL COLORMAP LUT
+       *    (Deep Navy -> Cyan -> Emerald Green -> Bright Gold -> Hot Red)
+       * ========================================================================= */
+      const LUT_RGB = new Uint8ClampedArray(256 * 3);
+      (function buildColorLUT() {
+        const stops = [
+          [0.00,   4,   7,  12],
+          [0.14,  10,  26,  74],
+          [0.32,   8, 138, 152],
+          [0.52,  34, 220,  80],
+          [0.72, 240, 224,  28],
+          [0.88, 255, 114,  18],
+          [1.00, 255,  38,  26]
+        ];
+        for (let i = 0; i < 256; i++) {
+          const t = i / 255;
+          let s0 = stops[0], s1 = stops[stops.length - 1];
+          for (let j = 0; j < stops.length - 1; j++) {
+            if (t >= stops[j][0] && t <= stops[j + 1][0]) {
+              s0 = stops[j];
+              s1 = stops[j + 1];
+              break;
+            }
+          }
+          const f = (t - s0[0]) / Math.max(0.0001, s1[0] - s0[0]);
+          LUT_RGB[i * 3]     = Math.round(s0[1] + (s1[1] - s0[1]) * f);
+          LUT_RGB[i * 3 + 1] = Math.round(s0[2] + (s1[2] - s0[2]) * f);
+          LUT_RGB[i * 3 + 2] = Math.round(s0[3] + (s1[3] - s0[3]) * f);
+        }
+      })();
+
+      /* =========================================================================
+       * 4. APPLICATION STATE & RACE-SAFE PLAYBACK/LOAD TOKENS
+       * ========================================================================= */
+      const AUDIO_EXT_RE = /\.(wav|ogg|flac|mp3|mp4|m4a|aiff|aif|aac|opus|webm)$/i;
+      const STANDARD_FREQ_TICKS = [100, 500, 1000, 4000, 10000, 16000, 24000];
+
+      const state = {
+        audioBuffer: null,
+        monoSamples: null,
+        sampleRate: 48000,
+        nyquist: 24000,
+        duration: 12,
+        filename: '01_RESONANCE_LAB.WAV',
+
+        // Directory / Playlist
+        playlist: [],       // { name, file?, handle?, demoId? }
+        playlistIndex: 0,
+        playHistory: [],    // Stack of previously played track indices (used for Shuffle Prev)
+        playMode: 'OFF',    // 'OFF' | 'RPT' | 'SHF'
+
+        // Race-safe monotonic counters
+        playbackToken: 0,   // Incremented on every start/stop/seek/load to invalidate stale onended
+        loadToken: 0,       // Incremented on every loadTrack to cancel stale async decodes
+
+        // Playback Engine
+        isPlaying: false,
+        currentTime: 0,
+        bufferSource: null,
+        playbackStartCtxTime: 0,
+        playbackStartOffset: 0,
+
+        // Volume Level (0..100%) — Reflected on Red Bar & applied to Master Gain
+        volumePercent: 80,
+
+        // Viewport Coordinates (True Independent X & Y Zoom/Pan)
+        viewT0: 0,
+        viewT1: 12,
+        minFreq: 100,
+        viewF0: 100,
+        viewF1: 24000,
+
+        // Bandpass Rectangular Selection
+        selection: null,    // { t0, t1, f0, f1 }
+        draftRect: null,    // { x0, y0, x1, y1 }
+
+        // Fader Values
+        depthNorm: 0.56,    // Slider 1: DEPTH (-42dB to -114dB)
+        denoiseNorm: 0.0,   // Slider 2: DENOISE (0.0 = OFF true bypass, 1.0 = 100% max suppression)
+        speedNorm: 0.5,     // Slider 3: SPEED (0.0 = 0.5×, 0.5 = 1× normal, 1.0 = 2×)
+
+        // Cached FFT Matrix for Instant Depth Re-Coloring
+        specCols: 0,
+        specDbCache: null,
+        specCacheT0: -1,
+        specCacheT1: -1,
+        fftDirty: true,
+        colorDirty: true,
+        lastFftRenderMs: 0,
+
+        // Hardware Button Visual States
+        btnPressed: [false, false, false, false, false, false, false],
+        btnFlash:   [false, false, false, false, false, false, false],
+        eqActive: false,
+        starActive: false,
+
+        // Large-File Streaming (≥ 200 MB)
+        largeFileMode: false,       // true when MediaElementAudioSourceNode path is active
+        largeBlobUrl: null,         // current blob URL — revoked on each track change
+        currentFile: null,          // File object for the active large-file track (worker needs it)
+        mediaSource: null,          // MediaElementAudioSourceNode — created once, reused
+        mediaSourceConnected: false,// tracks whether mediaSource is currently in the signal chain
+        workerSeq: 0,               // monotonic counter for stale worker-result rejection
+        specWorkerPending: false    // true while worker is computing spectrogram
+      };
+
+      /* =========================================================================
+       * 5. DOM REFERENCES
+       * ========================================================================= */
+      const els = {
+        audioFileInput: document.getElementById('audioFileInput'),
+        folderInput: document.getElementById('folderInput'),
+        btnMountFolder: document.getElementById('btnMountFolder'),
+        dropOverlay: document.getElementById('dropOverlay'),
+        toast: document.getElementById('toast'),
+        filenameDisplay: document.getElementById('filenameDisplay'),
+        trackIndexBadge: document.getElementById('trackIndexBadge'),
+
+        spectrogramShell: document.getElementById('spectrogramShell'),
+        spectrogramCanvas: document.getElementById('spectrogramCanvas'),
+        overlayCanvas: document.getElementById('overlayCanvas'),
+        spectrogramComputing: document.getElementById('spectrogramComputing'),
+        audioEl: document.getElementById('largeFileAudio'),
+        freqAxisLabels: document.getElementById('freqAxisLabels'),
+
+        badgeLoading: document.getElementById('badgeLoading'),
+        badgeSelection: document.getElementById('badgeSelection'),
+        badgeSelectionText: document.getElementById('badgeSelectionText'),
+        badgeZoomReset: document.getElementById('badgeZoomReset'),
+
+        scrubber: document.getElementById('scrubber'),
+        viewportBar: document.getElementById('viewportBar'),
+        scrubberFill: document.getElementById('scrubberFill'),
+        tick0: document.getElementById('tick0'),
+        tick1: document.getElementById('tick1'),
+        tick2: document.getElementById('tick2'),
+        tick3: document.getElementById('tick3'),
+
+        rackPeakLed: document.getElementById('rackPeakLed'),
+        faderDepth: document.getElementById('faderDepth'),
+        thumbDepthWrap: document.getElementById('thumbDepthWrap'),
+        valDepth: document.getElementById('valDepth'),
+
+        faderDenoise: document.getElementById('faderDenoise'),
+        thumbDenoiseWrap: document.getElementById('thumbDenoiseWrap'),
+        thumbDenoiseKnob: document.getElementById('thumbDenoiseKnob'),
+        thumbDenoiseLed: document.getElementById('thumbDenoiseLed'),
+        valDenoise: document.getElementById('valDenoise'),
+
+        faderSpeed: document.getElementById('faderSpeed'),
+        thumbSpeedWrap: document.getElementById('thumbSpeedWrap'),
+        thumbSpeedLed: document.getElementById('thumbSpeedLed'),
+        valSpeed: document.getElementById('valSpeed'),
+
+        volBarControl: document.getElementById('volBarControl'),
+        volBarFill: document.getElementById('volBarFill'),
+        volPctLabel: document.getElementById('volPctLabel'),
+
+        dirBarFill: document.getElementById('dirBarFill'),
+        dirDepthLabel: document.getElementById('dirDepthLabel'),
+
+        meterLFill: document.getElementById('meterLFill'),
+        meterRFill: document.getElementById('meterRFill'),
+        meterLLabel: document.getElementById('meterLLabel'),
+        meterRLabel: document.getElementById('meterRLabel'),
+
+        timeDisplay: document.getElementById('timeDisplay'),
+        transportBar: document.getElementById('transportBar')
+      };
+
+      const specCtx = els.spectrogramCanvas.getContext('2d', { alpha: false });
+      const ovlCtx  = els.overlayCanvas.getContext('2d');
+
+      /* =========================================================================
+       * 6. FORMATTING & TOAST HELPERS
+       * ========================================================================= */
+      let toastTimer = null;
+      function showToast(msg) {
+        els.toast.textContent = msg;
+        els.toast.classList.remove('opacity-0');
+        els.toast.classList.add('opacity-100');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+          els.toast.classList.remove('opacity-100');
+          els.toast.classList.add('opacity-0');
+        }, 2100);
+      }
+
+      function formatTimecode(sec) {
+        const s = Math.max(0, sec);
+        const hrs = Math.floor(s / 3600);
+        const mins = Math.floor((s % 3600) / 60);
+        const secs = Math.floor(s % 60);
+        const ms = Math.floor((s % 1) * 1000);
+        const p2 = (n) => String(n).padStart(2, '0');
+        const p3 = (n) => String(n).padStart(3, '0');
+        return `(${p2(hrs)}:${p2(mins)}:${p2(secs)}.${p3(ms)})`;
+      }
+
+      function formatAxisTime(sec) {
+        const s = Math.max(0, sec);
+        if (s >= 3600) {
+          const h = Math.floor(s / 3600);
+          const m = Math.floor((s % 3600) / 60);
+          return `${h}h${String(m).padStart(2, '0')}m`;
+        }
+        const m = Math.floor(s / 60);
+        const rem = s % 60;
+        if (state.viewT1 - state.viewT0 < 10) {
+          const remStr = rem.toFixed(1);
+          if (parseFloat(remStr) >= 60) return `${m + 1}:00.0`;
+          return `${m}:${remStr.padStart(4, '0')}`;
+        }
+        return `${m}:${String(Math.floor(rem)).padStart(2, '0')}`;
+      }
+
+      function formatFreq(hz) {
+        if (hz >= 1000) {
+          const k = hz / 1000;
+          return Math.abs(k - Math.round(k)) < 0.08 ? `${Math.round(k)}k` : `${k.toFixed(1)}k`;
+        }
+        return `${Math.round(hz)}`;
+      }
+
+      // Maps fader 0..1 → exponential rate 0.5×..2× (1× at centre 0.5)
+      // Formula: 2^(norm*2 - 1)  →  norm=0 → 0.5×, norm=0.5 → 1×, norm=1 → 2×
+      function speedNormToRate(norm) {
+        return Math.pow(2, norm * 2 - 1);
+      }
+
+      /* =========================================================================
+       * 7. SPECTROGRAM COORDINATE MAPPING (Time & Log-Frequency)
+       * ========================================================================= */
+      function xToTime(x, w) {
+        const norm = Math.max(0, Math.min(1, x / Math.max(1, w)));
+        return state.viewT0 + norm * (state.viewT1 - state.viewT0);
+      }
+
+      function timeToX(t, w) {
+        const span = Math.max(0.0001, state.viewT1 - state.viewT0);
+        return ((t - state.viewT0) / span) * w;
+      }
+
+      function yToFreq(y, h) {
+        const normY = 1 - Math.max(0, Math.min(1, y / Math.max(1, h)));
+        const f0 = Math.max(20, state.viewF0);
+        const f1 = Math.max(f0 + 20, state.viewF1);
+        return f0 * Math.pow(f1 / f0, normY);
+      }
+
+      function freqToY(freq, h) {
+        const f0 = Math.max(20, state.viewF0);
+        const f1 = Math.max(f0 + 20, state.viewF1);
+        const clamped = Math.max(f0, Math.min(f1, freq));
+        const normY = Math.log(clamped / f0) / Math.log(f1 / f0);
+        return (1 - normY) * h;
+      }
+
+      /* =========================================================================
+       * 8. WEB AUDIO DSP GRAPH
+       *    (24dB/oct Bandpass -> Adaptive Wind HP -> STFT Wiener Denoiser -> Hiss Shelf -> Stereo Meters)
+       * ========================================================================= */
+      let audioCtx = null;
+      let hp1 = null, hp2 = null, lp1 = null, lp2 = null;
+      let windHpFilter = null, hissShelfFilter = null;
+      let denoiseWorkletNode = null;
+      let denoiseWorkletLoading = false;
+      let masterGain = null;
+      let splitter = null;
+      let analyserL = null, analyserR = null;
+      let meterDataL = null, meterDataR = null;
+
+      // Inline Blob-URL AudioWorkletProcessor: 512-pt Overlap-Add STFT Wiener Spectral Denoiser
+      const DENOISE_WORKLET_CODE = `
+        class SpectralDenoiserProcessor extends AudioWorkletProcessor {
+          static get parameterDescriptors() {
+            return [{
+              name: 'denoise',
+              defaultValue: 0,
+              minValue: 0,
+              maxValue: 1,
+              automationRate: 'k-rate'
+            }];
+          }
+
+          constructor() {
+            super();
+            this.N = 512;
+            this.H = 256;
+            this.bins = 257;
+
+            this.hann = new Float32Array(this.N);
+            this.bitRev = new Uint16Array(this.N);
+            this.cosTbl = new Float32Array(this.N >> 1);
+            this.sinTbl = new Float32Array(this.N >> 1);
+
+            const logN = 9;
+            for (let i = 0; i < this.N; i++) {
+              this.hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (this.N - 1)));
+              let rev = 0, x = i;
+              for (let b = 0; b < logN; b++) { rev = (rev << 1) | (x & 1); x >>= 1; }
+              this.bitRev[i] = rev;
+            }
+            for (let i = 0; i < (this.N >> 1); i++) {
+              const a = (-2 * Math.PI * i) / this.N;
+              this.cosTbl[i] = Math.cos(a);
+              this.sinTbl[i] = Math.sin(a);
+            }
+
+            this.re = new Float32Array(this.N);
+            this.im = new Float32Array(this.N);
+
+            // Independent stereo channel state
+            this.ch = [this._makeChannel(), this._makeChannel()];
+          }
+
+          _makeChannel() {
+            const noisePSD = new Float32Array(this.bins);
+            noisePSD.fill(1e-5);
+            const prevGain = new Float32Array(this.bins);
+            prevGain.fill(1.0);
+            return {
+              inRing: new Float32Array(this.N),
+              inPos: 0,
+              hopCount: 0,
+              outRing: new Float32Array(this.N),
+              outRead: 0,
+              noisePSD,
+              prevGain
+            };
+          }
+
+          _fft(re, im, inverse) {
+            const n = this.N;
+            for (let i = 0; i < n; i++) {
+              const j = this.bitRev[i];
+              if (j > i) {
+                let t = re[i]; re[i] = re[j]; re[j] = t;
+                t = im[i]; im[i] = im[j]; im[j] = t;
+              }
+            }
+            const sign = inverse ? -1 : 1;
+            for (let size = 2; size <= n; size <<= 1) {
+              const half = size >> 1;
+              const step = n / size;
+              for (let i = 0; i < n; i += size) {
+                let tbl = 0;
+                for (let j = i; j < i + half; j++) {
+                  const k = j + half;
+                  const wr = this.cosTbl[tbl];
+                  const wi = sign * this.sinTbl[tbl];
+                  const tr = re[k] * wr - im[k] * wi;
+                  const ti = re[k] * wi + im[k] * wr;
+                  re[k] = re[j] - tr;
+                  im[k] = im[j] - ti;
+                  re[j] += tr;
+                  im[j] += ti;
+                  tbl += step;
+                }
+              }
+            }
+            if (inverse) {
+              const invN = 1 / n;
+              for (let i = 0; i < n; i++) { re[i] *= invN; im[i] *= invN; }
+            }
+          }
+
+          _processFrame(st, amount) {
+            const N = this.N;
+            const re = this.re;
+            const im = this.im;
+            const hann = this.hann;
+
+            for (let i = 0; i < N; i++) {
+              re[i] = st.inRing[(st.inPos + i) & (N - 1)] * hann[i];
+              im[i] = 0;
+            }
+
+            this._fft(re, im, false);
+
+            // Over-subtraction & spectral floor scaled smoothly by denoise amount
+            const alpha = 0.8 + amount * 3.8;
+            const minFloor = Math.max(0.012, 1.0 - amount * 0.985);
+            const wetMix = Math.min(1.0, amount * 4.0); // Smooth click-free dry/wet crossfade near 0
+            const noisePSD = st.noisePSD;
+            const prevGain = st.prevGain;
+
+            for (let k = 0; k < this.bins; k++) {
+              const r = re[k], ii = im[k];
+              const psd = r * r + ii * ii + 1e-12;
+
+              // Asymmetric minimum-statistics noise floor tracker
+              // Tracks downward quickly into quiet gaps; rises very slowly so speech/harmonics stay intact
+              if (psd < noisePSD[k]) {
+                noisePSD[k] = 0.80 * noisePSD[k] + 0.20 * psd;
+              } else {
+                noisePSD[k] = 0.996 * noisePSD[k] + 0.004 * psd;
+              }
+
+              // Wiener-style spectral subtraction gain
+              const rawGain = Math.max(minFloor, 1.0 - (alpha * noisePSD[k]) / psd);
+              // Temporal smoothing across frames to prevent musical-noise artifacts
+              const smoothGain = 0.58 * prevGain[k] + 0.42 * rawGain;
+              prevGain[k] = smoothGain;
+
+              const finalGain = (1.0 - wetMix) + wetMix * smoothGain;
+              re[k] *= finalGain;
+              im[k] *= finalGain;
+              if (k > 0 && k < (N >> 1)) {
+                const mirror = N - k;
+                re[mirror] *= finalGain;
+                im[mirror] *= finalGain;
+              }
+            }
+
+            this._fft(re, im, true);
+
+            // 50% Overlap-Add synthesis (Hann window sums to 1.0 across 256-sample hops)
+            for (let i = 0; i < N; i++) {
+              const idx = (st.outRead + i) & (N - 1);
+              st.outRing[idx] += re[i];
+            }
+          }
+
+          process(inputs, outputs, parameters) {
+            const input = inputs[0];
+            const output = outputs[0];
+            if (!input || !output || input.length === 0) return true;
+
+            const amount = parameters.denoise[0];
+            const numCh = Math.min(2, input.length, output.length);
+            const blockSize = output[0].length;
+            const N = this.N;
+            const H = this.H;
+
+            // True zero-coloration dry bypass when Slider 2 is all the way down (OFF)
+            if (amount <= 0.001) {
+              for (let c = 0; c < numCh; c++) {
+                const inp = input[c];
+                const out = output[c];
+                const st = this.ch[c];
+                for (let i = 0; i < blockSize; i++) {
+                  const s = inp[i];
+                  out[i] = s;
+                  // Keep input ring warm for click-free engagement when user raises fader
+                  st.inRing[st.inPos] = s;
+                  st.inPos = (st.inPos + 1) & (N - 1);
+                }
+              }
+              return true;
+            }
+
+            for (let c = 0; c < numCh; c++) {
+              const inp = input[c];
+              const out = output[c];
+              const st = this.ch[c];
+              for (let i = 0; i < blockSize; i++) {
+                st.inRing[st.inPos] = inp[i];
+                st.inPos = (st.inPos + 1) & (N - 1);
+                st.hopCount++;
+
+                if (st.hopCount >= H) {
+                  st.hopCount = 0;
+                  this._processFrame(st, amount);
+                }
+
+                out[i] = st.outRing[st.outRead];
+                st.outRing[st.outRead] = 0;
+                st.outRead = (st.outRead + 1) & (N - 1);
+              }
+            }
+            return true;
+          }
+        }
+        registerProcessor('spectral-denoiser', SpectralDenoiserProcessor);
+      `;
+
+      function applyDenoiseParams() {
+        if (!audioCtx || !windHpFilter || !hissShelfFilter) return;
+        const now = audioCtx.currentTime;
+        const d = Math.max(0, Math.min(1, state.denoiseNorm));
+
+        // 1. Adaptive Wind & Rumble Highpass Filter (10Hz bypass at 0%, 45Hz -> 185Hz for 1% -> 100%)
+        const windCutoff = d <= 0.005 ? 10 : (45 + d * 140);
+        windHpFilter.frequency.setTargetAtTime(windCutoff, now, 0.02);
+
+        // 2. Real-time STFT Wiener Spectral Denoiser Worklet Parameter
+        if (denoiseWorkletNode) {
+          const p = denoiseWorkletNode.parameters.get('denoise');
+          if (p) p.setTargetAtTime(d, now, 0.02);
+        }
+
+        // 3. High-frequency Hiss Shelf (tames broadband hiss above 12.5kHz when denoise > 60%)
+        const hissGainDb = d <= 0.60 ? 0 : -18 * ((d - 0.60) / 0.40);
+        hissShelfFilter.gain.setTargetAtTime(hissGainDb, now, 0.025);
+      }
+
+      function applySpeedParam() {
+        const rate = speedNormToRate(state.speedNorm);
+        if (state.isPlaying && state.bufferSource && audioCtx) {
+          // Re-anchor the reference point before changing rate so getLiveCurrentTime stays accurate
+          const pos = getLiveCurrentTime();
+          state.playbackStartOffset = pos;
+          state.playbackStartCtxTime = audioCtx.currentTime;
+          state.bufferSource.playbackRate.value = rate;
+        }
+      }
+
+      async function initDenoiseWorklet() {
+        if (!audioCtx || !audioCtx.audioWorklet || denoiseWorkletNode || denoiseWorkletLoading) return;
+        denoiseWorkletLoading = true;
+        try {
+          const blob = new Blob([DENOISE_WORKLET_CODE], { type: 'application/javascript' });
+          const url = URL.createObjectURL(blob);
+          await audioCtx.audioWorklet.addModule(url);
+          URL.revokeObjectURL(url);
+
+          denoiseWorkletNode = new AudioWorkletNode(audioCtx, 'spectral-denoiser', {
+            numberOfInputs: 1,
+            numberOfOutputs: 1,
+            outputChannelCount: [2]
+          });
+
+          // Splice worklet cleanly between windHpFilter and hissShelfFilter
+          windHpFilter.disconnect(hissShelfFilter);
+          windHpFilter.connect(denoiseWorkletNode);
+          denoiseWorkletNode.connect(hissShelfFilter);
+          applyDenoiseParams();
+        } catch (err) {
+          console.warn('AudioWorklet denoiser unavailable; using filter-only fallback:', err);
+        } finally {
+          denoiseWorkletLoading = false;
+        }
+      }
+
+      function ensureAudioGraph() {
+        if (audioCtx) {
+          if (audioCtx.state === 'suspended') audioCtx.resume();
+          return;
+        }
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        audioCtx = new Ctx();
+
+        // Steep 4th-order (24dB/oct) Cascaded Highpass + Lowpass for frequency isolation
+        hp1 = audioCtx.createBiquadFilter();
+        hp2 = audioCtx.createBiquadFilter();
+        hp1.type = hp2.type = 'highpass';
+        hp1.Q.value = hp2.Q.value = 0.7071;
+
+        lp1 = audioCtx.createBiquadFilter();
+        lp2 = audioCtx.createBiquadFilter();
+        lp1.type = lp2.type = 'lowpass';
+        lp1.Q.value = lp2.Q.value = 0.7071;
+
+        // Real-time Denoise Chain: Adaptive Wind HP -> (STFT Wiener Worklet) -> HF Hiss Shelf
+        windHpFilter = audioCtx.createBiquadFilter();
+        windHpFilter.type = 'highpass';
+        windHpFilter.Q.value = 0.7071;
+        windHpFilter.frequency.value = 10;
+
+        hissShelfFilter = audioCtx.createBiquadFilter();
+        hissShelfFilter.type = 'highshelf';
+        hissShelfFilter.frequency.value = 12500;
+        hissShelfFilter.gain.value = 0;
+
+        masterGain = audioCtx.createGain();
+        masterGain.gain.value = state.volumePercent / 100;
+
+        // Stereo splitter for independent Left & Right Cyan LED bars
+        splitter = audioCtx.createChannelSplitter(2);
+        analyserL = audioCtx.createAnalyser();
+        analyserR = audioCtx.createAnalyser();
+        analyserL.fftSize = analyserR.fftSize = 512;
+        meterDataL = new Uint8Array(analyserL.fftSize);
+        meterDataR = new Uint8Array(analyserR.fftSize);
+
+        hp1.connect(hp2);
+        hp2.connect(lp1);
+        lp1.connect(lp2);
+        lp2.connect(windHpFilter);
+        windHpFilter.connect(hissShelfFilter);
+        hissShelfFilter.connect(masterGain);
+        masterGain.connect(audioCtx.destination);
+        masterGain.connect(splitter);
+        splitter.connect(analyserL, 0);
+        splitter.connect(analyserR, 1);
+
+        applyBandpassFilters();
+        applyDenoiseParams();
+        initDenoiseWorklet();
+      }
+
+      function applyBandpassFilters() {
+        if (!audioCtx) return;
+        const now = audioCtx.currentTime;
+        const nyq = Math.min(24000, audioCtx.sampleRate * 0.495);
+
+        if (state.selection) {
+          const fLow = Math.max(20, Math.min(nyq - 120, state.selection.f0));
+          const fHigh = Math.max(fLow + 45, Math.min(nyq, state.selection.f1));
+          hp1.frequency.setTargetAtTime(fLow, now, 0.012);
+          hp2.frequency.setTargetAtTime(fLow, now, 0.012);
+          lp1.frequency.setTargetAtTime(fHigh, now, 0.012);
+          lp2.frequency.setTargetAtTime(fHigh, now, 0.012);
+        } else {
+          hp1.frequency.setTargetAtTime(10, now, 0.012);
+          hp2.frequency.setTargetAtTime(10, now, 0.012);
+          lp1.frequency.setTargetAtTime(nyq, now, 0.012);
+          lp2.frequency.setTargetAtTime(nyq, now, 0.012);
+        }
+      }
+
+      function stopSourceNode() {
+        // Increment playbackToken so any pending onended callback from the stopped node is ignored
+        state.playbackToken++;
+        if (state.bufferSource) {
+          try {
+            state.bufferSource.onended = null;
+            state.bufferSource.stop();
+            state.bufferSource.disconnect();
+          } catch (_) {}
+          state.bufferSource = null;
+        }
+      }
+
+      function startPlayback(offsetSec = 0) {
+        if (!state.audioBuffer) return;
+        ensureAudioGraph();
+        stopSourceNode();
+        applyBandpassFilters();
+
+        const myToken = ++state.playbackToken;
+        const src = audioCtx.createBufferSource();
+        src.buffer = state.audioBuffer;
+        src.playbackRate.value = speedNormToRate(state.speedNorm);
+        src.connect(hp1);
+
+        let startPos = Math.max(0, Math.min(offsetSec, Math.max(0, state.duration - 0.005)));
+
+        if (state.selection) {
+          const selT0 = Math.max(0, state.selection.t0);
+          const selT1 = Math.min(state.duration, Math.max(selT0 + 0.04, state.selection.t1));
+          src.loop = true;
+          src.loopStart = selT0;
+          src.loopEnd = selT1;
+          if (startPos < selT0 || startPos >= selT1) startPos = selT0;
+        } else {
+          // Do not set src.loop for RPT; handle it cleanly in onended or via loop.
+          // Using src.loop = true for RPT gives sample-accurate gapless repeat.
+          src.loop = (state.playMode === 'RPT');
+          src.loopStart = 0;
+          src.loopEnd = state.duration;
+        }
+
+        // Race-safe natural track-end callback
+        src.onended = () => {
+          if (myToken !== state.playbackToken) return; // Stale callback — ignore!
+          if (!state.isPlaying || src.loop || state.selection) return;
+          state.bufferSource = null;
+          handleNaturalTrackEnd();
+        };
+
+        src.start(0, startPos);
+        state.bufferSource = src;
+        state.playbackStartCtxTime = audioCtx.currentTime;
+        state.playbackStartOffset = startPos;
+        state.currentTime = startPos;
+        state.isPlaying = true;
+        updateTransportVisuals();
+      }
+
+      function pausePlayback() {
+        state.currentTime = getLiveCurrentTime();
+        stopSourceNode();
+        state.isPlaying = false;
+        updateTransportVisuals();
+      }
+
+      function togglePlayPause() {
+        if (state.isPlaying) {
+          pausePlayback();
+        } else {
+          let startAt = state.selection ? state.selection.t0 : state.currentTime;
+          if (!state.selection && startAt >= state.duration - 0.05) startAt = 0;
+          startPlayback(startAt);
+        }
+      }
+
+      function getLiveCurrentTime() {
+        if (!state.isPlaying || !audioCtx) return state.currentTime;
+        const elapsed = audioCtx.currentTime - state.playbackStartCtxTime;
+        const raw = state.playbackStartOffset + elapsed * speedNormToRate(state.speedNorm);
+
+        if (state.selection) {
+          const t0 = state.selection.t0;
+          const span = Math.max(0.04, state.selection.t1 - t0);
+          return t0 + (((raw - t0) % span) + span) % span;
+        }
+        if (state.playMode === 'RPT' && state.duration > 0) {
+          return raw % state.duration;
+        }
+        return Math.min(state.duration, raw);
+      }
+
+      function handleNaturalTrackEnd() {
+        if (state.playMode === 'RPT') {
+          startPlayback(0);
+          return;
+        }
+        if (state.playMode === 'SHF') {
+          if (state.playlist.length > 1) {
+            const nextIdx = pickRandomTrackIndex();
+            loadTrack(nextIdx, true, true);
+          } else {
+            startPlayback(0);
+          }
+          return;
+        }
+        // Mode === 'OFF': auto-advance through directory until the last file finishes, then stop cleanly
+        if (state.playlist.length > 1 && state.playlistIndex < state.playlist.length - 1) {
+          loadTrack(state.playlistIndex + 1, true, true);
+        } else {
+          state.isPlaying = false;
+          state.currentTime = 0;
+          updateTransportVisuals();
+          updateTimeUI();
+          showToast('End of directory reached');
+        }
+      }
+
+      /* =========================================================================
+       * 9. RED VOLUME BAR & ANDROID WEBVIEW VOLUME BRIDGE
+       * ========================================================================= */
+      function setSystemVolume(percent, fromUserDrag = false) {
+        const clamped = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+        state.volumePercent = clamped;
+        els.volBarFill.style.width = `${clamped}%`;
+        els.volPctLabel.textContent = `${clamped}%`;
+
+        if (masterGain && audioCtx) {
+          masterGain.gain.setTargetAtTime(clamped / 100, audioCtx.currentTime, 0.015);
+        }
+        if (fromUserDrag && window.AndroidBridge && typeof window.AndroidBridge.setVolumePercent === 'function') {
+          try { window.AndroidBridge.setVolumePercent(clamped); } catch (_) {}
+        }
+      }
+
+      // Expose globally for direct Android WebView volume injection
+      window.setSystemVolume = (pct) => setSystemVolume(pct, false);
+
+      (function bindVolumeBar() {
+        const updateFromEvent = (e) => {
+          const rect = els.volBarControl.getBoundingClientRect();
+          const norm = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+          setSystemVolume(norm * 100, true);
+        };
+        els.volBarControl.addEventListener('pointerdown', (e) => {
+          e.preventDefault();
+          els.volBarControl.setPointerCapture(e.pointerId);
+          updateFromEvent(e);
+        });
+        els.volBarControl.addEventListener('pointermove', (e) => {
+          if (els.volBarControl.hasPointerCapture(e.pointerId)) updateFromEvent(e);
+        });
+      })();
+
+      function syncAndroidBridgeVolume() {
+        if (window.AndroidBridge && typeof window.AndroidBridge.getVolumePercent === 'function') {
+          try {
+            const devVol = window.AndroidBridge.getVolumePercent();
+            if (typeof devVol === 'number' && !Number.isNaN(devVol)) {
+              setSystemVolume(devVol, false);
+            }
+          } catch (_) {}
+        }
+      }
+
+      /* =========================================================================
+       * 10. YELLOW DIRECTORY DEPTH BAR & TRACK INDEX BADGE
+       * ========================================================================= */
+      function updateDirectoryDepthBar() {
+        const total = Math.max(1, state.playlist.length);
+        const current = Math.max(1, Math.min(total, state.playlistIndex + 1));
+        const pct = (current / total) * 100;
+        els.dirBarFill.style.width = `${pct}%`;
+        els.dirDepthLabel.textContent = `${current}/${total}`;
+        els.trackIndexBadge.textContent = `${current}/${total}`;
+      }
+
+      /* =========================================================================
+       * 11. PRE-LOADED 5-TRACK VIRTUAL DEMO DIRECTORY (48kHz -> 24kHz Nyquist)
+       * ========================================================================= */
+      const DEMO_TRACKS = [
+        { name: '01_RESONANCE_LAB.WAV',    demoId: 0 },
+        { name: '02_SUBHARMONIC_DRIFT.WAV', demoId: 1 },
+        { name: '03_CHIRP_SWEEP_24K.WAV',   demoId: 2 },
+        { name: '04_VOCAL_FORMANTS.WAV',    demoId: 3 },
+        { name: '05_PULSE_MATRIX.WAV',      demoId: 4 }
+      ];
+
+      const demoBufferCache = new Map();
+
+      function synthesizeDemoTrack(demoId) {
+        if (demoBufferCache.has(demoId)) return demoBufferCache.get(demoId);
+
+        const sr = 48000; // 24kHz Nyquist to showcase full 100Hz-24kHz axis
+        const dur = 12;
+        const len = sr * dur;
+        const chL = new Float32Array(len);
+        const chR = new Float32Array(len);
+        const mono = new Float32Array(len);
+
+        // Stateful noise generators for realistic room hiss & low-frequency wind rumble
+        let windStateL = 0, windStateR = 0;
+        let hissLpL = 0, hissLpR = 0;
+
+        for (let i = 0; i < len; i++) {
+          const t = i / sr;
+          let lVal = 0, rVal = 0;
+
+          // Realistic low-frequency wind rumble (30-140Hz) + broadband room hiss
+          const wL = Math.random() * 2 - 1;
+          const wR = Math.random() * 2 - 1;
+          windStateL = windStateL * 0.992 + wL * 0.08;
+          windStateR = windStateR * 0.992 + wR * 0.08;
+          const windGust = 0.65 + 0.35 * Math.sin(2 * Math.PI * 0.22 * t);
+          const windL = windStateL * 0.26 * windGust;
+          const windR = windStateR * 0.26 * windGust;
+
+          hissLpL = hissLpL * 0.35 + wL * 0.65;
+          hissLpR = hissLpR * 0.35 + wR * 0.65;
+          const roomHissL = hissLpL * 0.048 + Math.sin(2 * Math.PI * 60 * t) * 0.018;
+          const roomHissR = hissLpR * 0.048 + Math.sin(2 * Math.PI * 60 * t) * 0.018;
+
+          if (demoId === 0) {
+            // 01_RESONANCE_LAB: Rich harmonic stack + resonant mid-band sweep + rhythmic shimmer
+            const env = 0.55 + 0.45 * Math.sin(2 * Math.PI * 0.35 * t);
+            const h = (
+              Math.sin(2 * Math.PI * 165 * t) * 0.28 +
+              Math.sin(2 * Math.PI * 330 * t) * 0.20 +
+              Math.sin(2 * Math.PI * 660 * t) * 0.14 +
+              Math.sin(2 * Math.PI * 1320 * t) * 0.09
+            ) * env;
+            const modPhase = 2 * Math.PI * (2400 * t - (1400 / (2 * Math.PI * 0.25)) * Math.cos(2 * Math.PI * 0.25 * t));
+            const sweep = Math.sin(modPhase) * 0.18 + Math.sin(modPhase * 2.02) * 0.09;
+            const pulse = Math.pow(Math.max(0, Math.sin(2 * Math.PI * 2.0 * t)), 8);
+            const hi = Math.sin(2 * Math.PI * 8400 * t) * 0.12 * pulse + Math.sin(2 * Math.PI * 14500 * t) * 0.07 * pulse;
+            const pan = 0.5 + 0.35 * Math.sin(2 * Math.PI * 0.4 * t);
+            lVal = h + sweep * (1 - pan * 0.4) + hi * pan;
+            rVal = h + sweep * (0.6 + pan * 0.4) + hi * (1 - pan);
+          } else if (demoId === 1) {
+            // 02_SUBHARMONIC_DRIFT: Deep bass & drifting low-mid harmonics
+            const fBase = 110 + 18 * Math.sin(2 * Math.PI * 0.18 * t);
+            const sub = Math.sin(2 * Math.PI * fBase * t) * 0.34 + Math.sin(2 * Math.PI * fBase * 2 * t) * 0.22;
+            const mid = Math.sin(2 * Math.PI * (440 + 120 * Math.sin(2 * Math.PI * 0.3 * t)) * t) * 0.16;
+            const bell = Math.sin(2 * Math.PI * 3200 * t) * Math.exp(-((t % 1.5) * 4.5)) * 0.22;
+            const pan = 0.5 + 0.4 * Math.cos(2 * Math.PI * 0.33 * t);
+            lVal = sub + mid * pan + bell * (1 - pan);
+            rVal = sub + mid * (1 - pan) + bell * pan;
+          } else if (demoId === 2) {
+            // 03_CHIRP_SWEEP_24K: Logarithmic upward & downward chirps spanning 150Hz -> 22kHz
+            const cycle = (t % 4) / 4;
+            const fMin = 150, fMax = 21500;
+            const k = Math.log(fMax / fMin) / 4;
+            const chirpUp = Math.sin((2 * Math.PI * fMin / k) * (Math.exp(k * (t % 4)) - 1)) * 0.26;
+            const invT = 4 - (t % 4);
+            const chirpDn = Math.sin((2 * Math.PI * fMin / k) * (Math.exp(k * invT) - 1)) * 0.20;
+            const drone = Math.sin(2 * Math.PI * 220 * t) * 0.16 * (0.5 + 0.5 * Math.sin(2 * Math.PI * 0.5 * t));
+            lVal = chirpUp + drone * 0.8 + chirpDn * 0.45;
+            rVal = chirpDn + drone * 0.8 + chirpUp * 0.45;
+          } else if (demoId === 3) {
+            // 04_VOCAL_FORMANTS: Clustered formant bands (F1 ~650Hz, F2 ~1.8kHz, F3 ~3.4kHz, F4 ~6.5kHz)
+            const vibrato = 1 + 0.015 * Math.sin(2 * Math.PI * 5.2 * t);
+            const f1 = (550 + 240 * Math.sin(2 * Math.PI * 0.4 * t)) * vibrato;
+            const f2 = (1650 + 600 * Math.cos(2 * Math.PI * 0.32 * t)) * vibrato;
+            const f3 = (3200 + 500 * Math.sin(2 * Math.PI * 0.55 * t)) * vibrato;
+            const f4 = 6400 * vibrato;
+            const gate = 0.35 + 0.65 * Math.pow(Math.max(0, Math.sin(2 * Math.PI * 0.85 * t)), 1.5);
+            const v = (
+              Math.sin(2 * Math.PI * f1 * t) * 0.26 +
+              Math.sin(2 * Math.PI * f2 * t) * 0.22 +
+              Math.sin(2 * Math.PI * f3 * t) * 0.15 +
+              Math.sin(2 * Math.PI * f4 * t) * 0.08
+            ) * gate;
+            const pan = 0.5 + 0.3 * Math.sin(2 * Math.PI * 0.6 * t);
+            lVal = v * (0.7 + 0.3 * pan);
+            rVal = v * (1.0 - 0.3 * pan);
+          } else {
+            // 05_PULSE_MATRIX: Crisp percussive transients, stepped FM arpeggio & hi-hat bursts
+            const step = Math.floor(t * 4) % 8;
+            const notes = [220, 330, 440, 554, 659, 880, 1108, 1318];
+            const freq = notes[step];
+            const env = Math.exp(-((t * 4) % 1) * 7.5);
+            const arp = (Math.sin(2 * Math.PI * freq * t) * 0.28 + Math.sin(2 * Math.PI * freq * 2.01 * t) * 0.14) * env;
+            const kickEnv = Math.exp(-((t * 2) % 1) * 14);
+            const kick = Math.sin(2 * Math.PI * (140 * kickEnv + 55) * ((t * 2) % 1)) * 0.32 * kickEnv;
+            const hatEnv = Math.exp(-(((t * 4 + 0.5) % 1)) * 22);
+            const hat = (Math.random() * 2 - 1) * 0.16 * hatEnv;
+            const pan = (step % 2 === 0) ? 0.78 : 0.22;
+            lVal = kick + arp * pan + hat * (1 - pan);
+            rVal = kick + arp * (1 - pan) + hat * pan;
+          }
+
+          chL[i] = Math.max(-0.96, Math.min(0.96, lVal + windL + roomHissL));
+          chR[i] = Math.max(-0.96, Math.min(0.96, rVal + windR + roomHissR));
+          mono[i] = (chL[i] + chR[i]) * 0.5;
+        }
+
+        const buf = new AudioBuffer({ numberOfChannels: 2, length: len, sampleRate: sr });
+        buf.copyToChannel(chL, 0);
+        buf.copyToChannel(chR, 1);
+
+        const result = { buf, mono };
+        demoBufferCache.set(demoId, result);
+        return result;
+      }
+
+      function applyLoadedBuffer(audioBuffer, precomputedMono, displayName, autoplay) {
+        stopSourceNode();
+        state.isPlaying = false;
+
+        let mono = precomputedMono;
+        if (!mono) {
+          const len = audioBuffer.length;
+          if (audioBuffer.numberOfChannels === 1) {
+            mono = audioBuffer.getChannelData(0);
+          } else {
+            mono = new Float32Array(len);
+            const c0 = audioBuffer.getChannelData(0);
+            const c1 = audioBuffer.getChannelData(1);
+            for (let i = 0; i < len; i++) mono[i] = (c0[i] + c1[i]) * 0.5;
+          }
+        }
+
+        state.audioBuffer = audioBuffer;
+        state.monoSamples = mono;
+        state.sampleRate = audioBuffer.sampleRate;
+        state.nyquist = Math.min(24000, audioBuffer.sampleRate * 0.5);
+        state.duration = audioBuffer.duration;
+        state.filename = displayName.toUpperCase();
+        state.currentTime = 0;
+
+        // Reset viewport & bandpass selection on new track
+        state.viewT0 = 0;
+        state.viewT1 = Math.max(0.1, state.duration);
+        state.viewF0 = state.minFreq;
+        state.viewF1 = state.nyquist;
+        state.selection = null;
+        state.draftRect = null;
+
+        els.filenameDisplay.textContent = state.filename;
+        updateDirectoryDepthBar();
+        updateSelectionBadge();
+        updateZoomBadge();
+        updateFreqAxisLabels();
+        updateTimeAxisTicks();
+        updateTimeUI();
+
+        state.fftDirty = true;
+        state.colorDirty = true;
+        renderSpectrogramIfNeeded(true);
+
+        if (autoplay) {
+          startPlayback(0);
+        } else {
+          updateTransportVisuals();
+        }
+      }
+
+      /* =========================================================================
+       * 12. FAST ON-DEMAND FULL-FILE 1024-PT FFT SPECTROGRAM RENDERER
+       * ========================================================================= */
+      function computeViewportFFTs(cols) {
+        if (!state.monoSamples || cols < 2) return;
+        const samples = state.monoSamples;
+        const totalSamples = samples.length;
+        const sr = state.sampleRate;
+        const t0 = state.viewT0;
+        const tSpan = Math.max(0.005, state.viewT1 - t0);
+
+        if (!state.specDbCache || state.specCols !== cols) {
+          state.specCols = cols;
+          state.specDbCache = new Float32Array(cols * FFT_BINS);
+        }
+        const cache = state.specDbCache;
+
+        // Multi-pass peak-hold when zoomed out on very large audio files
+        const samplesPerCol = (tSpan * sr) / cols;
+        const subPasses = samplesPerCol > FFT_SIZE * 10 ? 3 : (samplesPerCol > FFT_SIZE * 3 ? 2 : 1);
+        const invScale = 1 / (FFT_SIZE * 0.25);
+        const halfN = FFT_SIZE >> 1;
+
+        for (let c = 0; c < cols; c++) {
+          const colOffset = c * FFT_BINS;
+          for (let pass = 0; pass < subPasses; pass++) {
+            const frac = (c + (pass + 0.5) / subPasses) / cols;
+            const centerSample = Math.floor((t0 + frac * tSpan) * sr);
+            const start = centerSample - halfN;
+
+            if (start >= 0 && start + FFT_SIZE <= totalSamples) {
+              for (let i = 0; i < FFT_SIZE; i++) {
+                fftRe[i] = samples[start + i] * HANN_WIN[i];
+                fftIm[i] = 0;
+              }
+            } else {
+              for (let i = 0; i < FFT_SIZE; i++) {
+                const idx = start + i;
+                fftRe[i] = (idx >= 0 && idx < totalSamples) ? samples[idx] * HANN_WIN[i] : 0;
+                fftIm[i] = 0;
+              }
+            }
+
+            runFFT(fftRe, fftIm);
+
+            if (pass === 0) {
+              for (let k = 0; k < FFT_BINS; k++) {
+                const r = fftRe[k], im = fftIm[k];
+                const mag = Math.sqrt(r * r + im * im) * invScale;
+                cache[colOffset + k] = 20 * Math.log10(mag + 1e-6);
+              }
+            } else {
+              for (let k = 0; k < FFT_BINS; k++) {
+                const r = fftRe[k], im = fftIm[k];
+                const mag = Math.sqrt(r * r + im * im) * invScale;
+                const db = 20 * Math.log10(mag + 1e-6);
+                if (db > cache[colOffset + k]) cache[colOffset + k] = db;
+              }
+            }
+          }
+        }
+
+        state.specCacheT0 = t0;
+        state.specCacheT1 = state.viewT1;
+        state.fftDirty = false;
+        state.colorDirty = true;
+      }
+
+      function paintSpectrogramFromCache() {
+        const w = els.spectrogramCanvas.width;
+        const h = els.spectrogramCanvas.height;
+        if (!w || !h || !state.specDbCache) return;
+
+        const cols = state.specCols;
+        const cache = state.specDbCache;
+        const img = specCtx.createImageData(w, h);
+        const data = img.data;
+
+        // Slider 1 (DEPTH) adjusts dB noise floor (-42dB to -114dB) instantaneously
+        const dbFloor = -42 - state.depthNorm * 72;
+        const dbCeil  = -6 - (1 - state.depthNorm) * 6;
+        const invRange = 1 / Math.max(12, dbCeil - dbFloor);
+
+        const f0 = Math.max(20, state.viewF0);
+        const f1 = Math.max(f0 + 20, state.viewF1);
+        const logRatio = Math.log(f1 / f0);
+        const binScale = FFT_BINS / Math.max(1, state.nyquist);
+
+        const yBin0 = new Uint16Array(h);
+        const yBin1 = new Uint16Array(h);
+        const yFrac = new Float32Array(h);
+
+        for (let y = 0; y < h; y++) {
+          const normY = 1 - y / Math.max(1, h - 1);
+          const freq = f0 * Math.exp(normY * logRatio);
+          const bf = freq * binScale;
+          const b0 = Math.min(FFT_BINS - 1, Math.max(0, Math.floor(bf)));
+          const b1 = Math.min(FFT_BINS - 1, b0 + 1);
+          yBin0[y] = b0;
+          yBin1[y] = b1;
+          yFrac[y] = bf - b0;
+        }
+
+        const xColScale = cols / w;
+        for (let y = 0; y < h; y++) {
+          const b0 = yBin0[y];
+          const b1 = yBin1[y];
+          const frac = yFrac[y];
+          const rowOff = y * w * 4;
+
+          for (let x = 0; x < w; x++) {
+            const c = Math.min(cols - 1, Math.floor(x * xColScale));
+            const base = c * FFT_BINS;
+            const db = cache[base + b0] * (1 - frac) + cache[base + b1] * frac;
+            let norm = (db - dbFloor) * invRange;
+            if (norm < 0) norm = 0;
+            else if (norm > 1) norm = 1;
+
+            const lutIdx = ((norm * 255) | 0) * 3;
+            const p = rowOff + (x << 2);
+            data[p]     = LUT_RGB[lutIdx];
+            data[p + 1] = LUT_RGB[lutIdx + 1];
+            data[p + 2] = LUT_RGB[lutIdx + 2];
+            data[p + 3] = 255;
+          }
+        }
+
+        specCtx.putImageData(img, 0, 0);
+        state.colorDirty = false;
+      }
+
+      function renderSpectrogramIfNeeded(forceImmediate = false) {
+        const w = els.spectrogramCanvas.width;
+        if (!w || !state.monoSamples) return;
+
+        const now = performance.now();
+        if (state.fftDirty) {
+          if (!forceImmediate && now - state.lastFftRenderMs < 28) return;
+          computeViewportFFTs(w);
+          state.lastFftRenderMs = now;
+        }
+        if (state.colorDirty) {
+          paintSpectrogramFromCache();
+        }
+      }
+
+      /* =========================================================================
+       * 13. OVERLAY RENDERER (Playhead, Bandpass Selection Box, Draft Rect)
+       * ========================================================================= */
+      function drawOverlay() {
+        const w = els.overlayCanvas.width;
+        const h = els.overlayCanvas.height;
+        if (!w || !h) return;
+        ovlCtx.clearRect(0, 0, w, h);
+
+        // Active Bandpass Selection Region
+        if (state.selection) {
+          const sx0 = timeToX(state.selection.t0, w);
+          const sx1 = timeToX(state.selection.t1, w);
+          const sy0 = freqToY(state.selection.f1, h);
+          const sy1 = freqToY(state.selection.f0, h);
+
+          const rx = Math.max(0, Math.min(sx0, sx1));
+          const ry = Math.max(0, Math.min(sy0, sy1));
+          const rw = Math.max(2, Math.min(w, Math.max(sx0, sx1)) - rx);
+          const rh = Math.max(2, Math.min(h, Math.max(sy0, sy1)) - ry);
+
+          // Dim exterior frequencies & time outside the isolated box
+          ovlCtx.fillStyle = 'rgba(3, 7, 14, 0.60)';
+          ovlCtx.fillRect(0, 0, w, ry);
+          ovlCtx.fillRect(0, ry + rh, w, h - (ry + rh));
+          ovlCtx.fillRect(0, ry, rx, rh);
+          ovlCtx.fillRect(rx + rw, ry, w - (rx + rw), rh);
+
+          // Glowing Cyan Selection Border
+          ovlCtx.strokeStyle = '#38e8ff';
+          ovlCtx.lineWidth = 2;
+          ovlCtx.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1);
+
+          ovlCtx.fillStyle = 'rgba(56, 232, 255, 0.09)';
+          ovlCtx.fillRect(rx, ry, rw, rh);
+        }
+
+        // Draft Selection Box while dragging
+        if (state.draftRect) {
+          const d = state.draftRect;
+          const rx = Math.min(d.x0, d.x1);
+          const ry = Math.min(d.y0, d.y1);
+          const rw = Math.abs(d.x1 - d.x0);
+          const rh = Math.abs(d.y1 - d.y0);
+
+          ovlCtx.fillStyle = 'rgba(251, 191, 36, 0.14)';
+          ovlCtx.fillRect(rx, ry, rw, rh);
+          ovlCtx.strokeStyle = '#fbbf24';
+          ovlCtx.setLineDash([5, 3]);
+          ovlCtx.lineWidth = 1.75;
+          ovlCtx.strokeRect(rx + 0.5, ry + 0.5, rw, rh);
+          ovlCtx.setLineDash([]);
+        }
+
+        // Live Playhead Cursor
+        const t = getLiveCurrentTime();
+        if (t >= state.viewT0 && t <= state.viewT1) {
+          const px = timeToX(t, w);
+          ovlCtx.strokeStyle = state.selection ? '#4ade80' : '#ffffff';
+          ovlCtx.lineWidth = 1.5;
+          ovlCtx.beginPath();
+          ovlCtx.moveTo(px, 0);
+          ovlCtx.lineTo(px, h);
+          ovlCtx.stroke();
+
+          ovlCtx.fillStyle = state.selection ? '#4ade80' : '#38e8ff';
+          ovlCtx.beginPath();
+          ovlCtx.moveTo(px - 5, 0);
+          ovlCtx.lineTo(px + 5, 0);
+          ovlCtx.lineTo(px, 7);
+          ovlCtx.closePath();
+          ovlCtx.fill();
+        }
+      }
+
+      /* =========================================================================
+       * 14. SPECTROGRAM INTERACTIONS (Click-to-Play, Bandpass Drag, 2-Finger Pinch/Pan)
+       * ========================================================================= */
+      const activePointers = new Map();
+      let gestureMode = 'idle'; // 'idle' | 'pending' | 'select' | 'pinch' | 'pan'
+      let startPt = null;
+      let prevPinch = null;
+      let prevPanPt = null;
+      let suppressNextTap = false;
+
+      function clampViewport() {
+        const minTimeSpan = Math.min(state.duration, 0.08);
+        let tSpan = Math.max(minTimeSpan, Math.min(state.duration, state.viewT1 - state.viewT0));
+        state.viewT0 = Math.max(0, Math.min(state.duration - tSpan, state.viewT0));
+        state.viewT1 = state.viewT0 + tSpan;
+
+        const minLogSpan = Math.log(1.25);
+        const maxLogSpan = Math.log(state.nyquist / state.minFreq);
+        let logF0 = Math.log(Math.max(state.minFreq, state.viewF0));
+        let logF1 = Math.log(Math.min(state.nyquist, state.viewF1));
+        let logSpan = Math.max(minLogSpan, Math.min(maxLogSpan, logF1 - logF0));
+
+        const minLog = Math.log(state.minFreq);
+        const maxLog = Math.log(state.nyquist);
+        logF0 = Math.max(minLog, Math.min(maxLog - logSpan, logF0));
+        logF1 = logF0 + logSpan;
+
+        state.viewF0 = Math.exp(logF0);
+        state.viewF1 = Math.exp(logF1);
+      }
+
+      function applyViewportZoomPan(zoomX, zoomY, anchorNormX, anchorNormY, panNormX, panNormY) {
+        // Horizontal Time Zoom & Pan
+        const oldTSpan = state.viewT1 - state.viewT0;
+        const anchorT = state.viewT0 + anchorNormX * oldTSpan;
+        const newTSpan = Math.max(Math.min(state.duration, 0.08), Math.min(state.duration, oldTSpan * zoomX));
+        state.viewT0 = anchorT - anchorNormX * newTSpan - panNormX * newTSpan;
+        state.viewT1 = state.viewT0 + newTSpan;
+
+        // Vertical Log-Frequency Zoom & Pan
+        const logF0 = Math.log(state.viewF0);
+        const logF1 = Math.log(state.viewF1);
+        const oldLogSpan = logF1 - logF0;
+        const anchorLogF = logF0 + (1 - anchorNormY) * oldLogSpan;
+        const maxLogSpan = Math.log(state.nyquist / state.minFreq);
+        const newLogSpan = Math.max(Math.log(1.25), Math.min(maxLogSpan, oldLogSpan * zoomY));
+        const newLogF0 = anchorLogF - (1 - anchorNormY) * newLogSpan + panNormY * newLogSpan;
+        state.viewF0 = Math.exp(newLogF0);
+        state.viewF1 = Math.exp(newLogF0 + newLogSpan);
+
+        clampViewport();
+        updateFreqAxisLabels();
+        updateTimeAxisTicks();
+        updateZoomBadge();
+
+        if (Math.abs(state.viewT0 - state.specCacheT0) > 1e-4 || Math.abs(state.viewT1 - state.specCacheT1) > 1e-4) {
+          state.fftDirty = true;
+        }
+        state.colorDirty = true;
+      }
+
+      function resetZoom() {
+        state.viewT0 = 0;
+        state.viewT1 = Math.max(0.1, state.duration);
+        state.viewF0 = state.minFreq;
+        state.viewF1 = state.nyquist;
+        updateFreqAxisLabels();
+        updateTimeAxisTicks();
+        updateZoomBadge();
+        state.fftDirty = true;
+        state.colorDirty = true;
+        renderSpectrogramIfNeeded(true);
+      }
+
+      function clearSelection(keepPlaying = true) {
+        if (!state.selection) return;
+        const pos = getLiveCurrentTime();
+        state.selection = null;
+        updateSelectionBadge();
+        applyBandpassFilters();
+        if (state.isPlaying && keepPlaying) startPlayback(pos);
+      }
+
+      function getLocalXY(e) {
+        const rect = els.spectrogramCanvas.getBoundingClientRect();
+        return {
+          x: e.clientX - rect.left,
+          y: e.clientY - rect.top,
+          w: Math.max(1, rect.width),
+          h: Math.max(1, rect.height)
+        };
+      }
+
+      els.spectrogramCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
+      els.spectrogramCanvas.addEventListener('dblclick', () => {
+        resetZoom();
+        showToast('Zoom reset to 1:1');
+      });
+
+      els.spectrogramCanvas.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        els.spectrogramCanvas.setPointerCapture(e.pointerId);
+        const pt = getLocalXY(e);
+        activePointers.set(e.pointerId, pt);
+
+        // Right-click, Middle-click, or Alt+Left-click -> Desktop Pan
+        if (e.button === 2 || e.button === 1 || (e.button === 0 && e.altKey)) {
+          gestureMode = 'pan';
+          prevPanPt = pt;
+          return;
+        }
+
+        if (activePointers.size === 1) {
+          gestureMode = 'pending';
+          startPt = pt;
+          suppressNextTap = false;
+        } else if (activePointers.size === 2) {
+          gestureMode = 'pinch';
+          state.draftRect = null;
+          suppressNextTap = true;
+          const [p1, p2] = Array.from(activePointers.values());
+          prevPinch = {
+            midX: (p1.x + p2.x) * 0.5,
+            midY: (p1.y + p2.y) * 0.5,
+            spanX: Math.abs(p1.x - p2.x),
+            spanY: Math.abs(p1.y - p2.y)
+          };
+        }
+      });
+
+      els.spectrogramCanvas.addEventListener('pointermove', (e) => {
+        if (!activePointers.has(e.pointerId)) return;
+        const pt = getLocalXY(e);
+        activePointers.set(e.pointerId, pt);
+
+        if (gestureMode === 'pan' && prevPanPt) {
+          const panNormX = (pt.x - prevPanPt.x) / pt.w;
+          const panNormY = (pt.y - prevPanPt.y) / pt.h;
+          applyViewportZoomPan(1, 1, 0.5, 0.5, panNormX, panNormY);
+          prevPanPt = pt;
+          return;
+        }
+
+        if (gestureMode === 'pinch' && activePointers.size >= 2 && prevPinch) {
+          const [p1, p2] = Array.from(activePointers.values());
+          const midX = (p1.x + p2.x) * 0.5;
+          const midY = (p1.y + p2.y) * 0.5;
+          const spanX = Math.abs(p1.x - p2.x);
+          const spanY = Math.abs(p1.y - p2.y);
+
+          // True independent X and Y pinch scaling anchored under fingers
+          let zoomX = 1, zoomY = 1;
+          if (prevPinch.spanX > 20 && spanX > 20) {
+            zoomX = Math.max(0.75, Math.min(1.35, prevPinch.spanX / spanX));
+          }
+          if (prevPinch.spanY > 20 && spanY > 20) {
+            zoomY = Math.max(0.75, Math.min(1.35, prevPinch.spanY / spanY));
+          }
+
+          const panNormX = (midX - prevPinch.midX) / pt.w;
+          const panNormY = (midY - prevPinch.midY) / pt.h;
+          const anchorNormX = Math.max(0, Math.min(1, midX / pt.w));
+          const anchorNormY = Math.max(0, Math.min(1, midY / pt.h));
+
+          applyViewportZoomPan(zoomX, zoomY, anchorNormX, anchorNormY, panNormX, panNormY);
+          prevPinch = { midX, midY, spanX, spanY };
+          return;
+        }
+
+        if ((gestureMode === 'pending' || gestureMode === 'select') && activePointers.size === 1 && startPt) {
+          const dx = pt.x - startPt.x;
+          const dy = pt.y - startPt.y;
+          if (gestureMode === 'pending' && Math.hypot(dx, dy) > 8) {
+            gestureMode = 'select';
+          }
+          if (gestureMode === 'select') {
+            state.draftRect = {
+              x0: Math.max(0, Math.min(pt.w, startPt.x)),
+              y0: Math.max(0, Math.min(pt.h, startPt.y)),
+              x1: Math.max(0, Math.min(pt.w, pt.x)),
+              y1: Math.max(0, Math.min(pt.h, pt.y))
+            };
+          }
+        }
+      });
+
+      function handlePointerEnd(e) {
+        if (!activePointers.has(e.pointerId)) return;
+        const pt = getLocalXY(e);
+        activePointers.delete(e.pointerId);
+
+        if (gestureMode === 'select' && state.draftRect) {
+          const d = state.draftRect;
+          state.draftRect = null;
+          if (Math.abs(d.x1 - d.x0) > 6 && Math.abs(d.y1 - d.y0) > 6) {
+            const tA = xToTime(Math.min(d.x0, d.x1), pt.w);
+            const tB = xToTime(Math.max(d.x0, d.x1), pt.w);
+            const fHigh = yToFreq(Math.min(d.y0, d.y1), pt.h);
+            const fLow  = yToFreq(Math.max(d.y0, d.y1), pt.h);
+
+            state.selection = {
+              t0: Math.max(0, tA),
+              t1: Math.min(state.duration, Math.max(tA + 0.05, tB)),
+              f0: Math.max(20, Math.min(fLow, fHigh - 40)),
+              f1: Math.min(state.nyquist, Math.max(fHigh, fLow + 40))
+            };
+            updateSelectionBadge();
+            startPlayback(state.selection.t0);
+            showToast(`Bandpass Loop: ${formatFreq(state.selection.f0)}–${formatFreq(state.selection.f1)}Hz`);
+          }
+          gestureMode = 'idle';
+          return;
+        }
+
+        if (gestureMode === 'pending' && !suppressNextTap) {
+          const clickedT = xToTime(pt.x, pt.w);
+          const clickedF = yToFreq(pt.y, pt.h);
+
+          // Clear bandpass box if tapped outside it
+          if (state.selection) {
+            const inside =
+              clickedT >= state.selection.t0 &&
+              clickedT <= state.selection.t1 &&
+              clickedF >= state.selection.f0 &&
+              clickedF <= state.selection.f1;
+            if (!inside) {
+              state.selection = null;
+              updateSelectionBadge();
+            }
+          }
+          startPlayback(clickedT);
+        }
+
+        if (activePointers.size === 0) {
+          gestureMode = 'idle';
+          prevPinch = null;
+          prevPanPt = null;
+          suppressNextTap = false;
+          renderSpectrogramIfNeeded(true);
+        } else if (activePointers.size === 1) {
+          gestureMode = 'idle';
+          prevPinch = null;
+          suppressNextTap = true;
+        }
+      }
+
+      els.spectrogramCanvas.addEventListener('pointerup', handlePointerEnd);
+      els.spectrogramCanvas.addEventListener('pointercancel', handlePointerEnd);
+
+      // Desktop Wheel Zoom: Wheel = Time X, Shift+Wheel = Freq Y, Ctrl+Wheel = Both
+      els.spectrogramCanvas.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const pt = getLocalXY(e);
+        const factor = e.deltaY > 0 ? 1.18 : 0.84;
+        const anchorX = Math.max(0, Math.min(1, pt.x / pt.w));
+        const anchorY = Math.max(0, Math.min(1, pt.y / pt.h));
+        if (e.ctrlKey || e.metaKey) {
+          applyViewportZoomPan(factor, factor, anchorX, anchorY, 0, 0);
+        } else if (e.shiftKey) {
+          applyViewportZoomPan(1, factor, anchorX, anchorY, 0, 0);
+        } else {
+          applyViewportZoomPan(factor, 1, anchorX, anchorY, 0, 0);
+        }
+      }, { passive: false });
+
+      // Overview Scrubber
+      els.scrubber.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        els.scrubber.setPointerCapture(e.pointerId);
+        const jump = (ev) => {
+          const rect = els.scrubber.getBoundingClientRect();
+          const norm = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+          const targetT = norm * state.duration;
+          const span = state.viewT1 - state.viewT0;
+          if (span < state.duration - 0.05) {
+            state.viewT0 = targetT - span * 0.5;
+            state.viewT1 = state.viewT0 + span;
+            clampViewport();
+            updateTimeAxisTicks();
+            state.fftDirty = true;
+          }
+          if (state.selection) clearSelection(false);
+          startPlayback(targetT);
+        };
+        jump(e);
+        const onMove = (ev) => { if (els.scrubber.hasPointerCapture(ev.pointerId)) jump(ev); };
+        const onUp = () => {
+          els.scrubber.removeEventListener('pointermove', onMove);
+          els.scrubber.removeEventListener('pointerup', onUp);
+          els.scrubber.removeEventListener('pointercancel', onUp);
+        };
+        els.scrubber.addEventListener('pointermove', onMove);
+        els.scrubber.addEventListener('pointerup', onUp);
+        els.scrubber.addEventListener('pointercancel', onUp);
+      });
+
+      /* =========================================================================
+       * 15. TRIPLE VERTICAL FADERS (Slider 1: DEPTH, Slider 2: DENOISE, Slider 3: SPEED)
+       * ========================================================================= */
+      function updateDepthFaderUI() {
+        els.thumbDepthWrap.style.top = `${88 - state.depthNorm * 76}%`;
+        els.valDepth.textContent = `${Math.round(-42 - state.depthNorm * 72)}dB`;
+      }
+
+      function updateDenoiseFaderUI() {
+        els.thumbDenoiseWrap.style.top = `${88 - state.denoiseNorm * 76}%`;
+        const pct = Math.round(state.denoiseNorm * 100);
+        const isActive = pct > 0;
+        els.valDenoise.textContent = isActive ? `${pct}%` : 'OFF';
+        els.valDenoise.className = isActive ? 'text-cyan-300 font-semibold' : 'text-slate-400';
+        els.thumbDenoiseKnob.classList.toggle('is-denoise-active', isActive);
+
+        if (els.thumbDenoiseLed) {
+          if (isActive) {
+            const intensity = 0.35 + state.denoiseNorm * 0.65;
+            els.thumbDenoiseLed.style.background = `linear-gradient(90deg, rgba(6,182,212,${intensity}), rgba(165,243,252,${Math.min(1, intensity + 0.15)}), rgba(6,182,212,${intensity}))`;
+            els.thumbDenoiseLed.style.boxShadow = `0 0 ${4 + Math.round(state.denoiseNorm * 8)}px rgba(34, 211, 238, ${intensity})`;
+          } else {
+            els.thumbDenoiseLed.style.background = '#1e293b';
+            els.thumbDenoiseLed.style.boxShadow = 'none';
+          }
+        }
+      }
+
+      function updateSpeedFaderUI() {
+        const rate = speedNormToRate(state.speedNorm);
+        const isNormal = Math.abs(rate - 1.0) < 0.005;
+        els.thumbSpeedWrap.style.top = `${88 - state.speedNorm * 76}%`;
+        els.valSpeed.textContent = isNormal ? '1×' : `${rate.toFixed(2)}×`;
+        els.valSpeed.className = isNormal
+          ? 'text-slate-400'
+          : (rate > 1 ? 'text-emerald-300 font-semibold' : 'text-amber-300 font-semibold');
+
+        if (els.thumbSpeedLed) {
+          if (isNormal) {
+            els.thumbSpeedLed.style.background = 'linear-gradient(90deg, #16a34a, #4ade80, #16a34a)';
+            els.thumbSpeedLed.style.boxShadow = '0 0 4px rgba(74, 222, 128, 0.42)';
+          } else if (rate > 1) {
+            const t = (rate - 1);  // 0..1 as rate goes 1..2
+            const a = 0.45 + t * 0.55;
+            els.thumbSpeedLed.style.background = `linear-gradient(90deg, rgba(22,163,74,${a}), rgba(74,222,128,${Math.min(1, a + 0.15)}), rgba(22,163,74,${a}))`;
+            els.thumbSpeedLed.style.boxShadow = `0 0 ${4 + Math.round(t * 10)}px rgba(74, 222, 128, ${a})`;
+          } else {
+            const t = 1 - rate;   // 0..0.5 as rate goes 1..0.5
+            const a = 0.45 + t * 1.1;
+            els.thumbSpeedLed.style.background = `linear-gradient(90deg, rgba(217,119,6,${Math.min(1,a)}), rgba(251,191,36,${Math.min(1,a+0.15)}), rgba(217,119,6,${Math.min(1,a)}))`;
+            els.thumbSpeedLed.style.boxShadow = `0 0 ${4 + Math.round(t * 10)}px rgba(251, 191, 36, ${Math.min(1,a)})`;
+          }
+        }
+      }
+
+      function bindVerticalFader(el, onNormChange, defaultNorm, onReset) {
+        const updateFromEvent = (e) => {
+          const rect = el.getBoundingClientRect();
+          const padTop = rect.height * 0.12;
+          const usable = Math.max(1, rect.height * 0.76);
+          const norm = 1 - Math.max(0, Math.min(1, (e.clientY - rect.top - padTop) / usable));
+          onNormChange(norm);
+        };
+        el.addEventListener('pointerdown', (e) => {
+          e.preventDefault();
+          el.setPointerCapture(e.pointerId);
+          updateFromEvent(e);
+        });
+        el.addEventListener('pointermove', (e) => {
+          if (el.hasPointerCapture(e.pointerId)) updateFromEvent(e);
+        });
+        el.addEventListener('dblclick', () => {
+          onNormChange(defaultNorm);
+          if (onReset) onReset();
+        });
+      }
+
+      bindVerticalFader(
+        els.faderDepth,
+        (norm) => {
+          state.depthNorm = norm;
+          updateDepthFaderUI();
+          state.colorDirty = true;
+        },
+        0.56,
+        () => showToast('Depth reset to -82dB')
+      );
+
+      bindVerticalFader(
+        els.faderDenoise,
+        (norm) => {
+          state.denoiseNorm = norm < 0.025 ? 0 : norm;
+          updateDenoiseFaderUI();
+          applyDenoiseParams();
+        },
+        0.0,
+        () => showToast('Denoise: OFF')
+      );
+
+      bindVerticalFader(
+        els.faderSpeed,
+        (norm) => {
+          // Snap to centre (1×) within a 2.5% dead-zone for precision reset
+          state.speedNorm = Math.abs(norm - 0.5) < 0.025 ? 0.5 : norm;
+          updateSpeedFaderUI();
+          applySpeedParam();
+        },
+        0.5,
+        () => {
+          state.speedNorm = 0.5;
+          updateSpeedFaderUI();
+          applySpeedParam();
+          showToast('Speed: 1× (normal)');
+        }
+      );
+
+      /* =========================================================================
+       * 16. DIRECTORY / PLAYLIST LOADER (Race-Safe Async Decoding & Auto-Play)
+       * ========================================================================= */
+      function pickRandomTrackIndex() {
+        const len = state.playlist.length;
+        if (len <= 1) return 0;
+        let idx = state.playlistIndex;
+        for (let tries = 0; tries < 8 && idx === state.playlistIndex; tries++) {
+          idx = Math.floor(Math.random() * len);
+        }
+        return idx;
+      }
+
+      async function loadTrack(index, autoplay = true, pushHistory = true) {
+        if (!state.playlist.length) return;
+        const clamped = ((index % state.playlist.length) + state.playlist.length) % state.playlist.length;
+
+        if (pushHistory && state.playlistIndex >= 0 && state.playlistIndex !== clamped) {
+          state.playHistory.push(state.playlistIndex);
+          if (state.playHistory.length > 64) state.playHistory.shift();
+        }
+
+        state.playlistIndex = clamped;
+        const entry = state.playlist[clamped];
+        updateDirectoryDepthBar();
+        els.filenameDisplay.textContent = entry.name.toUpperCase();
+
+        // Instant synthesis for pre-loaded virtual demo tracks
+        if (typeof entry.demoId === 'number') {
+          state.loadToken++;
+          const demo = synthesizeDemoTrack(entry.demoId);
+          applyLoadedBuffer(demo.buf, demo.mono, entry.name, autoplay);
+          return;
+        }
+
+        stopSourceNode();
+        const myLoadToken = ++state.loadToken;
+        try {
+          els.badgeLoading.classList.remove('hidden');
+          ensureAudioGraph();
+          const fileObj = entry.file || (entry.handle ? await entry.handle.getFile() : null);
+          if (!fileObj) throw new Error('Track file unavailable');
+
+          const arrayBuf = await fileObj.arrayBuffer();
+          if (myLoadToken !== state.loadToken) return;
+
+          const decoded = await audioCtx.decodeAudioData(arrayBuf);
+          if (myLoadToken !== state.loadToken) return;
+
+          applyLoadedBuffer(decoded, null, entry.name, autoplay);
+        } catch (err) {
+          console.error('loadTrack error:', err);
+          showToast(`Failed to decode: ${entry.name}`);
+        } finally {
+          if (myLoadToken === state.loadToken) {
+            els.badgeLoading.classList.add('hidden');
+          }
+        }
+      }
+
+      function loadNext(autoplay = true) {
+        if (window.AndroidBridge && typeof window.AndroidBridge.loadNextTrack === 'function') {
+          try {
+            window.AndroidBridge.loadNextTrack();
+            return;
+          } catch (_) {}
+        }
+        if (!state.playlist.length) return;
+        if (state.playlist.length === 1) {
+          startPlayback(0);
+          return;
+        }
+        const nextIdx = (state.playMode === 'SHF')
+          ? pickRandomTrackIndex()
+          : (state.playlistIndex + 1) % state.playlist.length;
+        loadTrack(nextIdx, autoplay, true);
+      }
+
+      function loadPrev(autoplay = true) {
+        if (window.AndroidBridge && typeof window.AndroidBridge.loadPrevTrack === 'function') {
+          try {
+            window.AndroidBridge.loadPrevTrack();
+            return;
+          } catch (_) {}
+        }
+        if (!state.playlist.length) return;
+        if (state.playMode === 'SHF' && state.playHistory.length > 0) {
+          const histIdx = state.playHistory.pop();
+          loadTrack(histIdx, autoplay, false);
+          return;
+        }
+        const prevIdx = (state.playlistIndex - 1 + state.playlist.length) % state.playlist.length;
+        loadTrack(prevIdx, autoplay, false);
+      }
+
+      // External track loader for Android WebView (accepts URL, ArrayBuffer, or Blob/File)
+      async function loadExternalTrack(source, displayName = 'EXTERNAL_AUDIO.WAV', autoplay = true, dirIndex = null, dirTotal = null) {
+        stopSourceNode();
+        const myLoadToken = ++state.loadToken;
+        try {
+          els.badgeLoading.classList.remove('hidden');
+          ensureAudioGraph();
+          let arrayBuf;
+          if (source instanceof ArrayBuffer) {
+            arrayBuf = source;
+          } else if (source instanceof Blob) {
+            arrayBuf = await source.arrayBuffer();
+          } else if (typeof source === 'string') {
+            const resp = await fetch(source);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            arrayBuf = await resp.arrayBuffer();
+          } else {
+            throw new Error('Unsupported external track source');
+          }
+          if (myLoadToken !== state.loadToken) return;
+          const decoded = await audioCtx.decodeAudioData(arrayBuf);
+          if (myLoadToken !== state.loadToken) return;
+
+          if (typeof dirIndex === 'number' && typeof dirTotal === 'number' && dirTotal > 0) {
+            const clampedIdx = Math.max(0, Math.min(dirTotal - 1, dirIndex));
+            state.playlist = Array.from({ length: dirTotal }, (_, i) => ({
+              name: i === clampedIdx ? displayName : `TRACK_${i + 1}`
+            }));
+            state.playlistIndex = clampedIdx;
+          }
+          applyLoadedBuffer(decoded, null, displayName, autoplay);
+        } catch (err) {
+          console.error('loadExternalTrack error:', err);
+          showToast(`External load failed: ${displayName}`);
+        } finally {
+          if (myLoadToken === state.loadToken) {
+            els.badgeLoading.classList.add('hidden');
+          }
+        }
+      }
+
+      // Expose clean public API for Android WebView integration
+      window.PlayerAPI = {
+        loadNext: () => loadNext(true),
+        loadPrev: () => loadPrev(true),
+        setSystemVolume: (pct) => setSystemVolume(pct, false),
+        loadExternalTrack
+      };
+
+      function populatePlaylistFromFiles(fileList, autoPlayFirst = true) {
+        const audioFiles = Array.from(fileList)
+          .filter((f) => f.type.startsWith('audio/') || AUDIO_EXT_RE.test(f.name))
+          .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+
+        if (!audioFiles.length) {
+          showToast('No supported audio files found.');
+          return;
+        }
+
+        state.playlist = audioFiles.map((f) => ({ name: f.name, file: f }));
+        state.playHistory = [];
+        state.playlistIndex = -1;
+        showToast(`Mounted ${audioFiles.length} audio file${audioFiles.length > 1 ? 's' : ''}`);
+        loadTrack(0, autoPlayFirst, false);
+      }
+
+      async function mountDirectoryPicker() {
+        if (window.showDirectoryPicker) {
+          try {
+            const dirHandle = await window.showDirectoryPicker();
+            const entries = [];
+            for await (const entry of dirHandle.values()) {
+              if (entry.kind === 'file' && AUDIO_EXT_RE.test(entry.name)) {
+                entries.push({ name: entry.name, handle: entry });
+              }
+            }
+            entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+            if (!entries.length) {
+              showToast('No audio files in selected folder.');
+              return;
+            }
+            state.playlist = entries;
+            state.playHistory = [];
+            state.playlistIndex = -1;
+            showToast(`Directory mounted: ${entries.length} tracks`);
+            loadTrack(0, true, false);
+          } catch (err) {
+            if (err && err.name !== 'AbortError') els.folderInput.click();
+          }
+        } else {
+          els.folderInput.click();
+        }
+      }
+
+      /* =========================================================================
+       * 17. BOTTOM 7-BUTTON TRANSPORT DECK
+       * ========================================================================= */
+      const btnElements = [];
+
+      function buildTransportBar() {
+        els.transportBar.innerHTML = '';
+        TRANSPORT_DEFS.forEach((def, idx) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.title = def.label;
+          btn.setAttribute('aria-label', def.label);
+          btn.className = 'hw-btn aspect-square w-full focus:outline-none cursor-pointer';
+
+          const badgeHtml = def.badge
+            ? `<span class="mode-badge absolute bottom-[2px] text-[6.5px] font-mono font-bold tracking-tighter text-slate-300/90 leading-none z-10">${def.badge}</span>`
+            : '';
+
+          btn.innerHTML = `
+            <div class="hw-btn-rim">
+              <div class="hw-btn-groove">
+                <div class="hw-btn-cap">
+                  <svg class="hw-icon w-[64%] h-[64%] relative z-10 ${def.badge ? '-mt-2' : ''}" viewBox="0 0 24 24" overflow="visible">
+                    <g class="icon-group" fill="url(#iconSteelGrad)" stroke="#111827" stroke-width="1.05" stroke-linejoin="round" filter="url(#emboss3d)">
+                      ${def.svg}
+                    </g>
+                  </svg>
+                  ${badgeHtml}
+                </div>
+              </div>
+            </div>
+          `;
+
+          btn.addEventListener('pointerdown', (e) => {
+            e.preventDefault();
+            state.btnPressed[idx] = true;
+            updateSingleButtonVisual(idx);
+          });
+          const release = () => {
+            if (state.btnPressed[idx]) {
+              state.btnPressed[idx] = false;
+              updateSingleButtonVisual(idx);
+            }
+          };
+          btn.addEventListener('pointerup', () => {
+            release();
+            handleTransportAction(idx);
+          });
+          btn.addEventListener('pointerleave', release);
+          btn.addEventListener('pointercancel', release);
+
+          els.transportBar.appendChild(btn);
+          btnElements.push({ btn, def });
+        });
+        updateTransportVisuals();
+      }
+
+      function flashButton(idx, ms = 220) {
+        state.btnFlash[idx] = true;
+        updateSingleButtonVisual(idx);
+        setTimeout(() => {
+          state.btnFlash[idx] = false;
+          updateSingleButtonVisual(idx);
+        }, ms);
+      }
+
+      function updateSingleButtonVisual(idx) {
+        const entry = btnElements[idx];
+        if (!entry) return;
+        const { btn, def } = entry;
+        const pressed = state.btnPressed[idx];
+        let active = state.btnFlash[idx];
+        let color = def.activeColor;
+        const iconGroup = btn.querySelector('.icon-group');
+        const badge = btn.querySelector('.mode-badge');
+
+        if (idx === 1) {
+          active = state.isPlaying;
+          iconGroup.innerHTML = state.isPlaying ? SVG_PAUSE : SVG_PLAY;
+        } else if (idx === 2) {
+          active = state.playMode !== 'OFF';
+          color = state.playMode === 'SHF' ? 'cyan' : 'green';
+          iconGroup.innerHTML = state.playMode === 'SHF' ? SVG_SHUFFLE : SVG_REPEAT;
+          if (badge) {
+            badge.textContent = state.playMode;
+            badge.className = 'mode-badge absolute bottom-[2px] text-[6.5px] font-mono font-bold tracking-tighter leading-none z-10 ' +
+              (state.playMode === 'RPT' ? 'text-emerald-300' : (state.playMode === 'SHF' ? 'text-cyan-300' : 'text-slate-400'));
+          }
+        } else if (idx === 5) {
+          active = state.eqActive || state.btnFlash[idx];
+          color = 'cyan';
+        } else if (idx === 6) {
+          active = state.starActive || state.btnFlash[idx];
+          color = 'cyan';
+        }
+
+        btn.classList.toggle('is-pressed', pressed);
+        btn.classList.remove('is-active-green', 'is-active-cyan', 'is-active-red', 'is-active-amber');
+
+        if (active) {
+          btn.classList.add(`is-active-${color}`);
+          const gradMap = {
+            green: 'url(#iconGreenGlow)',
+            cyan:  'url(#iconCyanGlow)',
+            red:   'url(#iconRedGlow)',
+            amber: 'url(#iconAmberGlow)'
+          };
+          const filterMap = {
+            green: 'url(#ledGlowGreen)',
+            cyan:  'url(#ledGlowCyan)',
+            red:   'url(#ledGlowRed)',
+            amber: 'url(#ledGlowAmber)'
+          };
+          iconGroup.setAttribute('fill', gradMap[color] || 'url(#iconCyanGlow)');
+          iconGroup.setAttribute('filter', filterMap[color] || 'url(#ledGlowCyan)');
+          iconGroup.setAttribute('stroke', '#090d14');
+        } else {
+          iconGroup.setAttribute('fill', pressed ? 'url(#iconSteelPressed)' : 'url(#iconSteelGrad)');
+          iconGroup.setAttribute('filter', 'url(#emboss3d)');
+          iconGroup.setAttribute('stroke', '#111827');
+        }
+      }
+
+      function updateTransportVisuals() {
+        for (let i = 0; i < TRANSPORT_DEFS.length; i++) updateSingleButtonVisual(i);
+      }
+
+      function handleTransportAction(idx) {
+        switch (idx) {
+          case 0: // Button 1 (Eject): Open Multi-File Audio Picker
+            flashButton(0);
+            els.audioFileInput.click();
+            break;
+          case 1: // Button 2 (Play/Pause)
+            togglePlayPause();
+            break;
+          case 2: // Button 3 (Mode): OFF -> RPT -> SHF
+            if (state.playMode === 'OFF') {
+              state.playMode = 'RPT';
+              showToast('Mode: Repeat Current Track (RPT)');
+            } else if (state.playMode === 'RPT') {
+              state.playMode = 'SHF';
+              showToast('Mode: Shuffle Directory (SHF)');
+            } else {
+              state.playMode = 'OFF';
+              showToast('Mode: Sequential / No Loop (OFF)');
+            }
+            if (state.bufferSource && !state.selection) {
+              state.bufferSource.loop = (state.playMode === 'RPT');
+            }
+            updateTransportVisuals();
+            break;
+          case 3: // Button 4 (Previous)
+            flashButton(3);
+            loadPrev(true);
+            break;
+          case 4: // Button 5 (Next)
+            flashButton(4);
+            loadNext(true);
+            break;
+          case 5: // Button 6 (EQ Placeholder Toggle)
+            state.eqActive = !state.eqActive;
+            updateSingleButtonVisual(5);
+            showToast(`EQ Slot: ${state.eqActive ? 'ACTIVE (Placeholder)' : 'OFF'}`);
+            break;
+          case 6: // Button 7 (Star Placeholder Toggle)
+            state.starActive = !state.starActive;
+            updateSingleButtonVisual(6);
+            showToast(`Star Slot: ${state.starActive ? 'ACTIVE (Placeholder)' : 'OFF'}`);
+            break;
+        }
+      }
+
+      /* =========================================================================
+       * 18. LOG-SCALE FREQUENCY AXIS TICKS, TIME AXIS, STEREO METERS & LOOP
+       * ========================================================================= */
+      function updateFreqAxisLabels() {
+        const f0 = state.viewF0;
+        const f1 = state.viewF1;
+        const logSpan = Math.log(f1 / f0);
+
+        // Use exact standard ticks (100, 500, 1k, 4k, 10k, 16k, 24k) when unzoomed,
+        // or evenly spaced log-frequency ticks when zoomed in on a narrow band.
+        const isUnzoomed = f0 <= state.minFreq * 1.05 && f1 >= state.nyquist * 0.95;
+        let ticks = [];
+        if (isUnzoomed) {
+          ticks = STANDARD_FREQ_TICKS.filter((hz) => hz >= f0 * 0.98 && hz <= f1 * 1.02);
+          if (ticks[ticks.length - 1] < f1 * 0.95) ticks.push(f1);
+        } else {
+          const steps = 6;
+          for (let i = 0; i <= steps; i++) {
+            ticks.push(f0 * Math.pow(f1 / f0, i / steps));
+          }
+        }
+
+        let html = '';
+        for (const hz of ticks) {
+          const clamped = Math.max(f0, Math.min(f1, hz));
+          const norm = Math.log(clamped / f0) / Math.max(0.0001, logSpan);
+          const topPct = Math.max(2, Math.min(97, (1 - norm) * 100));
+          html += `
+            <div style="top: ${topPct.toFixed(2)}%;" class="absolute right-0.5 -translate-y-1/2 flex items-center gap-0.5 text-[8.5px] font-mono font-semibold text-slate-100/95 drop-shadow-[0_1px_2px_rgba(0,0,0,1)] leading-none">
+              <span>${formatFreq(hz)}</span>
+              <span class="w-1.5 h-[1px] bg-slate-200/85"></span>
+            </div>
+          `;
+        }
+        els.freqAxisLabels.innerHTML = html;
+      }
+
+      function updateTimeAxisTicks() {
+        const t0 = state.viewT0;
+        const span = state.viewT1 - t0;
+        els.tick0.textContent = formatAxisTime(t0);
+        els.tick1.textContent = formatAxisTime(t0 + span * 0.333);
+        els.tick2.textContent = formatAxisTime(t0 + span * 0.666);
+        els.tick3.textContent = formatAxisTime(state.viewT1);
+
+        const dur = Math.max(0.001, state.duration);
+        els.viewportBar.style.left = `${(t0 / dur) * 100}%`;
+        els.viewportBar.style.width = `${(span / dur) * 100}%`;
+      }
+
+      function updateSelectionBadge() {
+        if (state.selection) {
+          const s = state.selection;
+          els.badgeSelectionText.textContent = `BANDPASS ${formatFreq(s.f0)}–${formatFreq(s.f1)}Hz`;
+          els.badgeSelection.classList.remove('hidden');
+        } else {
+          els.badgeSelection.classList.add('hidden');
+        }
+      }
+
+      function updateZoomBadge() {
+        const zoomedX = (state.viewT1 - state.viewT0) < state.duration * 0.98;
+        const zoomedY = state.viewF0 > state.minFreq * 1.05 || state.viewF1 < state.nyquist * 0.96;
+        els.badgeZoomReset.classList.toggle('hidden', !(zoomedX || zoomedY));
+      }
+
+      function updateTimeUI() {
+        const t = getLiveCurrentTime();
+        els.timeDisplay.textContent = formatTimecode(t);
+        const pct = Math.max(0, Math.min(100, (t / Math.max(0.001, state.duration)) * 100));
+        els.scrubberFill.style.width = `${pct}%`;
+      }
+
+      function computeChannelRms(analyserNode, buf) {
+        analyserNode.getByteTimeDomainData(buf);
+        let sumSq = 0;
+        let peak = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const v = (buf[i] - 128) / 128;
+          sumSq += v * v;
+          const av = Math.abs(v);
+          if (av > peak) peak = av;
+        }
+        return { rms: Math.sqrt(sumSq / buf.length), peak };
+      }
+
+      function updateStereoMeters() {
+        let pctL = 4, pctR = 4, peakMax = 0.08;
+        let dbL = '-∞', dbR = '-∞';
+
+        if (state.isPlaying && analyserL && analyserR && meterDataL && meterDataR) {
+          const mL = computeChannelRms(analyserL, meterDataL);
+          const mR = computeChannelRms(analyserR, meterDataR);
+          pctL = Math.min(100, Math.max(6, Math.round(mL.rms * 215)));
+          pctR = Math.min(100, Math.max(6, Math.round(mR.rms * 215)));
+          peakMax = Math.max(mL.peak, mR.peak);
+
+          const valDbL = Math.max(-60, Math.round(20 * Math.log10(mL.rms + 1e-4)));
+          const valDbR = Math.max(-60, Math.round(20 * Math.log10(mR.rms + 1e-4)));
+          dbL = `${valDbL}dB`;
+          dbR = `${valDbR}dB`;
+        }
+
+        els.meterLFill.style.width = `${pctL}%`;
+        els.meterRFill.style.width = `${pctR}%`;
+        els.meterLLabel.textContent = dbL;
+        els.meterRLabel.textContent = dbR;
+        els.rackPeakLed.style.width = `${Math.min(100, Math.max(10, Math.round(peakMax * 115)))}%`;
+      }
+
+      function animate() {
+        renderSpectrogramIfNeeded(false);
+        drawOverlay();
+        if (state.isPlaying) updateTimeUI();
+        updateStereoMeters();
+        requestAnimationFrame(animate);
+      }
+
+      function resizeCanvases() {
+        const rect = els.spectrogramShell.getBoundingClientRect();
+        const w = Math.max(120, Math.floor(rect.width));
+        const h = Math.max(120, Math.floor(rect.height));
+
+        if (els.spectrogramCanvas.width !== w || els.spectrogramCanvas.height !== h) {
+          els.spectrogramCanvas.width = w;
+          els.spectrogramCanvas.height = h;
+          els.overlayCanvas.width = w;
+          els.overlayCanvas.height = h;
+          state.fftDirty = true;
+          state.colorDirty = true;
+          renderSpectrogramIfNeeded(true);
+          drawOverlay();
+        }
+      }
+
+      /* =========================================================================
+       * 19. GLOBAL EVENTS (File Inputs, Drag & Drop Folders, Keyboard Shortcuts)
+       * ========================================================================= */
+      els.audioFileInput.addEventListener('change', (e) => {
+        if (e.target.files && e.target.files.length) {
+          populatePlaylistFromFiles(e.target.files, true);
+          e.target.value = '';
+        }
+      });
+
+      els.folderInput.addEventListener('change', (e) => {
+        if (e.target.files && e.target.files.length) {
+          populatePlaylistFromFiles(e.target.files, true);
+          e.target.value = '';
+        }
+      });
+
+      els.btnMountFolder.addEventListener('click', mountDirectoryPicker);
+      els.badgeSelection.addEventListener('click', () => {
+        clearSelection(true);
+        showToast('Bandpass selection cleared');
+      });
+      els.badgeZoomReset.addEventListener('click', () => {
+        resetZoom();
+        showToast('Zoom reset to 1:1');
+      });
+
+      // Drag & Drop Audio Files or Entire Folders
+      let dragCounter = 0;
+      window.addEventListener('dragenter', (e) => {
+        e.preventDefault();
+        dragCounter++;
+        els.dropOverlay.classList.remove('hidden');
+        els.dropOverlay.classList.add('flex');
+      });
+      window.addEventListener('dragover', (e) => e.preventDefault());
+      window.addEventListener('dragleave', (e) => {
+        e.preventDefault();
+        dragCounter = Math.max(0, dragCounter - 1);
+        if (dragCounter === 0) {
+          els.dropOverlay.classList.add('hidden');
+          els.dropOverlay.classList.remove('flex');
+        }
+      });
+      window.addEventListener('drop', async (e) => {
+        e.preventDefault();
+        dragCounter = 0;
+        els.dropOverlay.classList.add('hidden');
+        els.dropOverlay.classList.remove('flex');
+
+        const items = e.dataTransfer && e.dataTransfer.items;
+        if (items && items.length && items[0].webkitGetAsEntry) {
+          const collected = [];
+          const readEntry = (entry) => new Promise((resolve) => {
+            if (entry.isFile) {
+              entry.file((f) => { collected.push(f); resolve(); }, () => resolve());
+            } else if (entry.isDirectory) {
+              // readEntries returns at most 100 entries per call — loop until empty batch
+              const reader = entry.createReader();
+              const readBatch = async () => {
+                reader.readEntries(async (batch) => {
+                  if (!batch.length) { resolve(); return; }
+                  for (const ent of batch) await readEntry(ent);
+                  readBatch();
+                }, () => resolve());
+              };
+              readBatch();
+            } else {
+              resolve();
+            }
+          });
+          for (const it of items) {
+            const ent = it.webkitGetAsEntry();
+            if (ent) await readEntry(ent);
+          }
+          if (collected.length) {
+            populatePlaylistFromFiles(collected, true);
+            return;
+          }
+        }
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+          populatePlaylistFromFiles(e.dataTransfer.files, true);
+        }
+      });
+
+      window.addEventListener('keydown', (e) => {
+        const tag = document.activeElement.tagName;
+        if (['INPUT', 'TEXTAREA', 'BUTTON'].includes(tag)) return;
+        if (e.code === 'Space') {
+          e.preventDefault();
+          togglePlayPause();
+        } else if (e.code === 'ArrowRight') {
+          e.preventDefault();
+          flashButton(4);
+          loadNext(true);
+        } else if (e.code === 'ArrowLeft') {
+          e.preventDefault();
+          flashButton(3);
+          loadPrev(true);
+        } else if (e.code === 'Escape') {
+          if (state.selection) {
+            clearSelection(true);
+            showToast('Bandpass selection cleared');
+          }
+        }
+      });
+
+      /* =========================================================================
+       * 20. INITIALIZATION
+       * ========================================================================= */
+      buildTransportBar();
+      updateDepthFaderUI();
+      updateDenoiseFaderUI();
+      updateSpeedFaderUI();
+      setSystemVolume(state.volumePercent, false);
+      syncAndroidBridgeVolume();
+
+      // Pre-populate the 5-track virtual demo directory and load Track 1
+      state.playlist = DEMO_TRACKS.map((t) => ({ ...t }));
+      state.playlistIndex = 0;
+      const firstDemo = synthesizeDemoTrack(0);
+      applyLoadedBuffer(firstDemo.buf, firstDemo.mono, state.playlist[0].name, false);
+
+      const ro = new ResizeObserver(() => resizeCanvases());
+      ro.observe(els.spectrogramShell);
+      window.addEventListener('resize', resizeCanvases);
+
+      window.addEventListener('load', () => {
+        resizeCanvases();
+        requestAnimationFrame(animate);
+      });
+    })();
+  </script>
+  <!-- Large-file streaming audio element (hidden) -->
+  <audio id="largeFileAudio" preload="metadata" style="display:none;"></audio>
+</body>
+</html>
