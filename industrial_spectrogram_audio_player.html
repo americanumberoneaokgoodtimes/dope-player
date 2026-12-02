@@ -1978,8 +1978,10 @@
             URL.revokeObjectURL(state.largeBlobUrl);
             state.largeBlobUrl = null;
           }
-          state.largeFileMode = false;
-          state.currentFile   = null;
+          state.largeFileMode      = false;
+          state.currentFile        = null;
+          state.workerSeq++;           // invalidate any in-flight worker result
+          state.specWorkerPending  = false; // unblock small-file spectrogram rendering
         }
       }
 
@@ -1998,6 +2000,7 @@
 
           // Selection loop via timeupdate polling
           if (state.selection) {
+            els.audioEl.loop = false; // prevent native loop from conflicting with selection loop
             const selT0 = Math.max(0, state.selection.t0);
             const selT1 = Math.min(state.duration, Math.max(selT0 + 0.04, state.selection.t1));
             els.audioEl.currentTime = startPos < selT0 || startPos >= selT1 ? selT0 : startPos;
@@ -3341,6 +3344,25 @@
               state.mediaSourceConnected = true;
             }
             applyLoadedMeta(displayName, els.audioEl.duration);
+            // VBR URL sources: listen for duration resolution (same pattern as loadLargeTrack)
+            if (state.duration === 0) {
+              const _extDurToken = myExtToken;
+              const onDurChange = () => {
+                if (_extDurToken !== state.loadToken) {
+                  els.audioEl.removeEventListener('durationchange', onDurChange);
+                  return;
+                }
+                const d = els.audioEl.duration;
+                if (isFinite(d) && d > 0) {
+                  state.duration = d;
+                  state.viewT1   = Math.max(0.1, d);
+                  updateTimeUI();
+                  updateTimeAxisTicks();
+                  els.audioEl.removeEventListener('durationchange', onDurChange);
+                }
+              };
+              els.audioEl.addEventListener('durationchange', onDurChange);
+            }
             applyBandpassFilters();
             if (autoplay) startPlayback(0); else updateTransportVisuals();
           } catch (err) {
