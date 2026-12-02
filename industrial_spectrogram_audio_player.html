@@ -1027,6 +1027,7 @@
        * ========================================================================= */
       const FFT_SIZE = 1024;
       const FFT_BINS = FFT_SIZE >> 1; // 512 frequency bins
+      const LARGE_FILE_THRESHOLD = 200 * 1024 * 1024; // 200 MB — files at or above this use the streaming path
       const HANN_WIN = new Float32Array(FFT_SIZE);
       const BIT_REV  = new Uint16Array(FFT_SIZE);
       const COS_TBL  = new Float32Array(FFT_BINS);
@@ -1083,7 +1084,251 @@
       }
 
       /* =========================================================================
-       * 3. HIGH-CONTRAST SPECTRAL COLORMAP LUT
+       * 3. SPECTROGRAM WEB WORKER (Inline Blob-URL — Large-File Path)
+       * ========================================================================= */
+      const SPECTROGRAM_WORKER_CODE = `
+        'use strict';
+        // ── FFT engine (copied verbatim from main thread) ───────────────────
+        const FFT_SIZE = 1024;
+        const FFT_BINS = FFT_SIZE >> 1;
+        const HANN_WIN = new Float32Array(FFT_SIZE);
+        const BIT_REV  = new Uint16Array(FFT_SIZE);
+        const COS_TBL  = new Float32Array(FFT_BINS);
+        const SIN_TBL  = new Float32Array(FFT_BINS);
+        const fftRe    = new Float32Array(FFT_SIZE);
+        const fftIm    = new Float32Array(FFT_SIZE);
+        (function initFFTTables() {
+          const logN = Math.log2(FFT_SIZE);
+          for (let i = 0; i < FFT_SIZE; i++) {
+            HANN_WIN[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (FFT_SIZE - 1)));
+            let rev = 0, x = i;
+            for (let b = 0; b < logN; b++) { rev = (rev << 1) | (x & 1); x >>= 1; }
+            BIT_REV[i] = rev;
+          }
+          for (let i = 0; i < FFT_BINS; i++) {
+            const angle = (-2 * Math.PI * i) / FFT_SIZE;
+            COS_TBL[i] = Math.cos(angle);
+            SIN_TBL[i] = Math.sin(angle);
+          }
+        })();
+        function runFFT(re, im) {
+          const n = FFT_SIZE;
+          for (let i = 0; i < n; i++) {
+            const j = BIT_REV[i];
+            if (j > i) { const tr = re[i]; re[i] = re[j]; re[j] = tr; const ti = im[i]; im[i] = im[j]; im[j] = ti; }
+          }
+          for (let size = 2; size <= n; size <<= 1) {
+            const half = size >> 1;
+            const step = n / size;
+            for (let i = 0; i < n; i += size) {
+              let tblIdx = 0;
+              for (let j = i; j < i + half; j++) {
+                const k = j + half;
+                const wr = COS_TBL[tblIdx], wi = SIN_TBL[tblIdx];
+                const tr = re[k] * wr - im[k] * wi;
+                const ti = re[k] * wi + im[k] * wr;
+                re[k] = re[j] - tr; im[k] = im[j] - ti;
+                re[j] += tr;        im[j] += ti;
+                tblIdx += step;
+              }
+            }
+          }
+        }
+
+        // ── WAV header parser ───────────────────────────────────────────────
+        // Returns { sampleRate, numChannels, bitsPerSample, audioFormat, dataOffset, dataSize, blockAlign }
+        // audioFormat: 1 = PCM integer, 3 = IEEE float
+        function parseWavHeader(buf) {
+          const view = new DataView(buf);
+          const readId = (off) => String.fromCharCode(view.getUint8(off),view.getUint8(off+1),view.getUint8(off+2),view.getUint8(off+3));
+          if (readId(0) !== 'RIFF' || readId(8) !== 'WAVE') throw new Error('Not a WAV file');
+          let fmt = null, dataOffset = -1, dataSize = 0;
+          let pos = 12;
+          while (pos + 8 <= buf.byteLength) {
+            const chunkId   = readId(pos);
+            const chunkSize = view.getUint32(pos + 4, true);
+            if (chunkId === 'fmt ') {
+              fmt = {
+                audioFormat:  view.getUint16(pos + 8,  true),
+                numChannels:  view.getUint16(pos + 10, true),
+                sampleRate:   view.getUint32(pos + 12, true),
+                blockAlign:   view.getUint16(pos + 20, true),
+                bitsPerSample:view.getUint16(pos + 22, true),
+              };
+            } else if (chunkId === 'data') {
+              dataOffset = pos + 8;
+              dataSize   = chunkSize;
+            }
+            pos += 8 + chunkSize + (chunkSize & 1); // word-align
+          }
+          if (!fmt || dataOffset < 0) throw new Error('WAV fmt/data chunk missing');
+          return { ...fmt, dataOffset, dataSize };
+        }
+
+        // ── PCM to float32 mono decoder ─────────────────────────────────────
+        function decodePCMMono(sliceBuf, header) {
+          const { bitsPerSample, audioFormat, numChannels, blockAlign } = header;
+          const bytesPerSample = bitsPerSample >> 3;
+          const numFrames = Math.floor(sliceBuf.byteLength / blockAlign);
+          const out = new Float32Array(numFrames);
+          const view = new DataView(sliceBuf);
+          for (let f = 0; f < numFrames; f++) {
+            let sum = 0;
+            const base = f * blockAlign;
+            for (let ch = 0; ch < numChannels; ch++) {
+              const off = base + ch * bytesPerSample;
+              let s = 0;
+              if (bitsPerSample === 8) {
+                s = (view.getUint8(off) - 128) / 128;
+              } else if (bitsPerSample === 16) {
+                s = view.getInt16(off, true) / 32768;
+              } else if (bitsPerSample === 24) {
+                const b0 = view.getUint8(off), b1 = view.getUint8(off+1), b2 = view.getUint8(off+2);
+                let v = b0 | (b1 << 8) | (b2 << 16);
+                if (v & 0x800000) v |= 0xFF000000;
+                s = v / 8388608;
+              } else if (bitsPerSample === 32 && audioFormat === 3) {
+                s = view.getFloat32(off, true);
+              } else if (bitsPerSample === 32) {
+                s = view.getInt32(off, true) / 2147483648;
+              }
+              sum += s;
+            }
+            out[f] = sum / numChannels;
+          }
+          return out;
+        }
+
+        // ── Shared: run FFTs on a mono float32 slice, write into result ─────
+        // samples covers the requested [t0, t1] window (or close to it).
+        // cols × FFT_BINS result written into resultData.
+        function computeFFTsOnSlice(samples, cols, resultData) {
+          const halfN    = FFT_SIZE >> 1;
+          const invScale = 1 / (FFT_SIZE * 0.25);
+          for (let c = 0; c < cols; c++) {
+            const frac        = (c + 0.5) / cols;
+            const centerSample = Math.floor(frac * samples.length);
+            const start        = centerSample - halfN;
+            for (let i = 0; i < FFT_SIZE; i++) {
+              const idx = start + i;
+              fftRe[i] = (idx >= 0 && idx < samples.length) ? samples[idx] * HANN_WIN[i] : 0;
+              fftIm[i] = 0;
+            }
+            runFFT(fftRe, fftIm);
+            const colOffset = c * FFT_BINS;
+            for (let k = 0; k < FFT_BINS; k++) {
+              const r = fftRe[k], im = fftIm[k];
+              const mag = Math.sqrt(r * r + im * im) * invScale;
+              resultData[colOffset + k] = 20 * Math.log10(mag + 1e-6);
+            }
+          }
+        }
+
+        // ── Message handler ─────────────────────────────────────────────────
+        let cancelFlag = false;
+        onmessage = async (e) => {
+          const msg = e.data;
+          if (msg.type === 'cancel') { cancelFlag = true; return; }
+          if (msg.type !== 'compute') return;
+          cancelFlag = false;
+          const { file, t0, t1, cols, seq } = msg;
+          const result = new Float32Array(cols * FFT_BINS);
+          try {
+            // Detect format: read first 12 bytes for RIFF/WAVE signature
+            const headerSlice = await file.slice(0, 512).arrayBuffer();
+            const sigView = new DataView(headerSlice);
+            const isWav = sigView.getUint32(0, false) === 0x52494646 &&  // 'RIFF'
+                          sigView.getUint32(8, false) === 0x57415645;    // 'WAVE'
+
+            if (isWav) {
+              // ── WAV: exact byte-level seeking ────────────────────────────
+              const hdr       = parseWavHeader(headerSlice);
+              const { sampleRate, blockAlign, dataOffset, dataSize } = hdr;
+              const byteStart = dataOffset + Math.floor(t0 * sampleRate) * blockAlign;
+              const byteEnd   = dataOffset + Math.ceil(t1  * sampleRate) * blockAlign;
+              const clampedStart = Math.max(dataOffset, Math.min(byteStart, dataOffset + dataSize));
+              const clampedEnd   = Math.min(dataOffset + dataSize, Math.max(byteEnd, clampedStart + blockAlign));
+              if (cancelFlag) return;
+              const sliceBuf = await file.slice(clampedStart, clampedEnd).arrayBuffer();
+              if (cancelFlag) return;
+              const samples = decodePCMMono(sliceBuf, hdr);
+              computeFFTsOnSlice(samples, cols, result);
+              postMessage({ type: 'result', seq, sampleRate, data: result }, [result.buffer]);
+            } else {
+              // ── Compressed (MP3 / FLAC / OGG): overlapping chunk decode ──
+              const CHUNK_BYTES   = 2 * 1024 * 1024;  // 2 MB per chunk
+              const OVERLAP_BYTES = 128 * 1024;        // 128 KB overlap each side
+              const { duration } = msg;
+              const fileSize = file.size;
+
+              // Estimate byte range proportional to [t0, t1]
+              const approxStart = Math.max(0, Math.floor(t0 / duration * fileSize) - OVERLAP_BYTES);
+              const approxEnd   = Math.min(fileSize, Math.ceil(t1 / duration * fileSize) + OVERLAP_BYTES);
+              const rangeSize   = approxEnd - approxStart;
+
+              const monoMix = (buf) => {
+                const nCh = buf.numberOfChannels, len = buf.length;
+                const out = new Float32Array(len);
+                const chs = [];
+                for (let c = 0; c < nCh; c++) chs.push(buf.getChannelData(c));
+                for (let i = 0; i < len; i++) {
+                  let s = 0;
+                  for (let c = 0; c < nCh; c++) s += chs[c][i];
+                  out[i] = s / nCh;
+                }
+                return out;
+              };
+
+              let samples = null;
+              let sampleRate = 44100;
+
+              if (rangeSize <= CHUNK_BYTES) {
+                if (cancelFlag) return;
+                const sliceBuf = await file.slice(approxStart, approxEnd).arrayBuffer();
+                if (cancelFlag) return;
+                try {
+                  const octx = new OfflineAudioContext(1, 1, 44100);
+                  const decoded = await octx.decodeAudioData(sliceBuf);
+                  sampleRate = decoded.sampleRate;
+                  samples = monoMix(decoded);
+                } catch (_) { samples = new Float32Array(0); }
+              } else {
+                const parts = [];
+                let chunkStart = approxStart;
+                while (chunkStart < approxEnd) {
+                  if (cancelFlag) return;
+                  const chunkEnd = Math.min(approxEnd, chunkStart + CHUNK_BYTES);
+                  try {
+                    const sliceBuf = await file.slice(chunkStart, chunkEnd).arrayBuffer();
+                    const octx = new OfflineAudioContext(1, 1, 44100);
+                    const decoded = await octx.decodeAudioData(sliceBuf);
+                    sampleRate = decoded.sampleRate;
+                    const mono = monoMix(decoded);
+                    const overlapSamples = Math.min(Math.floor(mono.length * 0.1), decoded.sampleRate);
+                    const trimStart = chunkStart > approxStart ? overlapSamples : 0;
+                    const trimEnd   = chunkEnd   < approxEnd   ? overlapSamples : 0;
+                    parts.push(mono.subarray(trimStart, mono.length - trimEnd));
+                  } catch (_) { /* silent chunk failure */ }
+                  chunkStart += CHUNK_BYTES - OVERLAP_BYTES;
+                }
+                const totalLen = parts.reduce((s, p) => s + p.length, 0);
+                samples = new Float32Array(totalLen);
+                let off = 0;
+                for (const p of parts) { samples.set(p, off); off += p.length; }
+              }
+
+              if (cancelFlag) return;
+              if (samples && samples.length > 0) computeFFTsOnSlice(samples, cols, result);
+              postMessage({ type: 'result', seq, sampleRate, data: result }, [result.buffer]);
+            }
+          } catch (err) {
+            postMessage({ type: 'error', seq, message: err.message });
+          }
+        };
+      `;
+
+      /* =========================================================================
+       * 4. HIGH-CONTRAST SPECTRAL COLORMAP LUT
        *    (Deep Navy -> Cyan -> Emerald Green -> Bright Gold -> Hot Red)
        * ========================================================================= */
       const LUT_RGB = new Uint8ClampedArray(256 * 3);
@@ -1582,6 +1827,10 @@
 
       function applySpeedParam() {
         const rate = speedNormToRate(state.speedNorm);
+        if (state.largeFileMode) {
+          if (els.audioEl) els.audioEl.playbackRate = rate;
+          return;
+        }
         if (state.isPlaying && state.bufferSource && audioCtx) {
           // Re-anchor the reference point before changing rate so getLiveCurrentTime stays accurate
           const pos = getLiveCurrentTime();
@@ -1698,6 +1947,14 @@
       function stopSourceNode() {
         // Increment playbackToken so any pending onended callback from the stopped node is ignored
         state.playbackToken++;
+
+        if (state.largeFileMode) {
+          els.audioEl.pause();
+          // Disconnect mediaSource when switching back to small-file path
+          // (called explicitly when entering small-path load — see loadTrack)
+          return;
+        }
+
         if (state.bufferSource) {
           try {
             state.bufferSource.onended = null;
@@ -1708,12 +1965,70 @@
         }
       }
 
+      // Called when transitioning from large-file path back to small-file path
+      function exitLargeFileMode() {
+        if (state.largeFileMode) {
+          els.audioEl.pause();
+          els.audioEl.src = '';
+          if (state.mediaSource && state.mediaSourceConnected) {
+            try { state.mediaSource.disconnect(); } catch (_) {}
+            state.mediaSourceConnected = false;
+          }
+          if (state.largeBlobUrl) {
+            URL.revokeObjectURL(state.largeBlobUrl);
+            state.largeBlobUrl = null;
+          }
+          state.largeFileMode = false;
+          state.currentFile   = null;
+        }
+      }
+
       function startPlayback(offsetSec = 0) {
-        if (!state.audioBuffer) return;
+        if (!state.largeFileMode && !state.audioBuffer) return;
         ensureAudioGraph();
-        stopSourceNode();
         applyBandpassFilters();
 
+        // ── Large-file path ──────────────────────────────────────────────────
+        if (state.largeFileMode) {
+          stopSourceNode(); // pauses audioEl
+          const myToken = ++state.playbackToken;
+          const startPos = Math.max(0, Math.min(offsetSec, Math.max(0, state.duration - 0.005)));
+          els.audioEl.currentTime = startPos;
+          els.audioEl.playbackRate = speedNormToRate(state.speedNorm);
+
+          // Selection loop via timeupdate polling
+          if (state.selection) {
+            const selT0 = Math.max(0, state.selection.t0);
+            const selT1 = Math.min(state.duration, Math.max(selT0 + 0.04, state.selection.t1));
+            els.audioEl.currentTime = startPos < selT0 || startPos >= selT1 ? selT0 : startPos;
+            const loopCheck = () => {
+              if (state.playbackToken !== myToken) {
+                els.audioEl.removeEventListener('timeupdate', loopCheck);
+                return;
+              }
+              if (els.audioEl.currentTime >= selT1) els.audioEl.currentTime = selT0;
+            };
+            els.audioEl.addEventListener('timeupdate', loopCheck);
+          } else {
+            els.audioEl.loop = (state.playMode === 'RPT');
+          }
+
+          const onEnded = () => {
+            if (myToken !== state.playbackToken) return;
+            if (!state.isPlaying || els.audioEl.loop || state.selection) return;
+            handleNaturalTrackEnd();
+          };
+          els.audioEl.addEventListener('ended', onEnded, { once: true });
+
+          els.audioEl.play().catch(() => {});
+          state.currentTime = startPos;
+          state.isPlaying = true;
+          updateTransportVisuals();
+          return;
+        }
+
+        // ── Small-file path (unchanged) ──────────────────────────────────────
+        stopSourceNode();
         const myToken = ++state.playbackToken;
         const src = audioCtx.createBufferSource();
         src.buffer = state.audioBuffer;
@@ -1730,7 +2045,6 @@
           src.loopEnd = selT1;
           if (startPos < selT0 || startPos >= selT1) startPos = selT0;
         } else {
-          // Do not set src.loop for RPT; handle it cleanly in onended or via loop.
           // Using src.loop = true for RPT gives sample-accurate gapless repeat.
           src.loop = (state.playMode === 'RPT');
           src.loopStart = 0;
@@ -1739,7 +2053,7 @@
 
         // Race-safe natural track-end callback
         src.onended = () => {
-          if (myToken !== state.playbackToken) return; // Stale callback — ignore!
+          if (myToken !== state.playbackToken) return;
           if (!state.isPlaying || src.loop || state.selection) return;
           state.bufferSource = null;
           handleNaturalTrackEnd();
@@ -1772,6 +2086,7 @@
       }
 
       function getLiveCurrentTime() {
+        if (state.largeFileMode) return els.audioEl ? els.audioEl.currentTime : state.currentTime;
         if (!state.isPlaying || !audioCtx) return state.currentTime;
         const elapsed = audioCtx.currentTime - state.playbackStartCtxTime;
         const raw = state.playbackStartOffset + elapsed * speedNormToRate(state.speedNorm);
@@ -2053,9 +2368,153 @@
       }
 
       /* =========================================================================
-       * 12. FAST ON-DEMAND FULL-FILE 1024-PT FFT SPECTROGRAM RENDERER
+       * 12. LARGE-FILE STREAMING PATH
        * ========================================================================= */
+
+      // Shared metadata setter for both paths — sets state and refreshes all UI that
+      // depends on track identity but NOT on having decoded PCM samples in RAM.
+      function applyLoadedMeta(displayName, duration) {
+        const dur = (isFinite(duration) && duration > 0) ? duration : 0;
+        state.sampleRate  = audioCtx ? audioCtx.sampleRate : 48000;
+        state.nyquist     = Math.min(24000, state.sampleRate * 0.5);
+        state.duration    = dur;
+        state.filename    = displayName.toUpperCase();
+        state.currentTime = 0;
+
+        state.viewT0   = 0;
+        state.viewT1   = Math.max(0.1, dur);
+        state.viewF0   = state.minFreq;
+        state.viewF1   = state.nyquist;
+        state.selection  = null;
+        state.draftRect  = null;
+
+        els.filenameDisplay.textContent = state.filename;
+        updateDirectoryDepthBar();
+        updateSelectionBadge();
+        updateZoomBadge();
+        updateFreqAxisLabels();
+        updateTimeAxisTicks();
+        updateTimeUI();
+
+        state.fftDirty   = true;
+        state.colorDirty = true;
+      }
+
+      async function loadLargeTrack(file, displayName, autoplay) {
+        stopSourceNode();
+        state.largeFileMode = true;
+        state.currentFile   = file;
+        state.specWorkerPending = false;
+        state.specDbCache   = null;
+
+        // Revoke previous blob URL to avoid memory leak
+        if (state.largeBlobUrl) {
+          URL.revokeObjectURL(state.largeBlobUrl);
+          state.largeBlobUrl = null;
+        }
+
+        const myLoadToken = ++state.loadToken;
+        try {
+          els.badgeLoading.classList.remove('hidden');
+          ensureAudioGraph();
+
+          state.largeBlobUrl  = URL.createObjectURL(file);
+          els.audioEl.src     = state.largeBlobUrl;
+
+          // Wait for metadata (duration, etc.)
+          await new Promise((resolve, reject) => {
+            const onMeta  = () => { cleanup(); resolve(); };
+            const onError = () => { cleanup(); reject(new Error('Audio element failed to load metadata')); };
+            const cleanup = () => {
+              els.audioEl.removeEventListener('loadedmetadata', onMeta);
+              els.audioEl.removeEventListener('error', onError);
+            };
+            if (els.audioEl.readyState >= 1) { resolve(); return; }
+            els.audioEl.addEventListener('loadedmetadata', onMeta);
+            els.audioEl.addEventListener('error', onError);
+          });
+
+          if (myLoadToken !== state.loadToken) return;
+
+          // Handle VBR MP3 / infinite duration
+          let dur = els.audioEl.duration;
+          if (!isFinite(dur) || dur <= 0) {
+            dur = 0;
+            // Listen for a valid duration once the browser resolves it
+            const onDurChange = () => {
+              const d = els.audioEl.duration;
+              if (isFinite(d) && d > 0) {
+                state.duration = d;
+                state.viewT1   = Math.max(0.1, d);
+                updateTimeUI();
+                updateTimeAxisTicks();
+                els.audioEl.removeEventListener('durationchange', onDurChange);
+              }
+            };
+            els.audioEl.addEventListener('durationchange', onDurChange);
+          }
+
+          // Wire MediaElementAudioSourceNode (create once, reuse across tracks)
+          if (!state.mediaSource) {
+            state.mediaSource = audioCtx.createMediaElementSource(els.audioEl);
+            state.mediaSourceConnected = false;
+          }
+          if (!state.mediaSourceConnected) {
+            state.mediaSource.connect(hp1);
+            state.mediaSourceConnected = true;
+          }
+
+          applyLoadedMeta(displayName, dur);
+          applyBandpassFilters();
+
+          if (autoplay) {
+            startPlayback(0);
+          } else {
+            renderSpectrogramIfNeeded(true);
+            updateTransportVisuals();
+          }
+        } catch (err) {
+          if (myLoadToken === state.loadToken) {
+            console.error('loadLargeTrack error:', err);
+            showToast(`Failed to load: ${displayName}`);
+          }
+        } finally {
+          if (myLoadToken === state.loadToken) {
+            els.badgeLoading.classList.add('hidden');
+          }
+        }
+      }
+
+      /* =========================================================================
+       * 13. FAST ON-DEMAND FULL-FILE 1024-PT FFT SPECTROGRAM RENDERER
+       * ========================================================================= */
+      let _lastWorkerCols = 0; // tracks cols used in the most recent worker compute request
+
+      function cancelWorker() {
+        if (spectrogramWorker) spectrogramWorker.postMessage({ type: 'cancel' });
+        state.specWorkerPending = false;
+      }
+
       function computeViewportFFTs(cols) {
+        // ── Large-file path: delegate to worker ─────────────────────────────
+        if (state.largeFileMode) {
+          if (!state.currentFile || cols < 2) return;
+          cancelWorker();
+          state.workerSeq++;
+          _lastWorkerCols = cols;
+          state.specWorkerPending = true;
+          spectrogramWorker.postMessage({
+            type: 'compute',
+            file: state.currentFile,
+            t0: state.viewT0,
+            t1: state.viewT1,
+            cols,
+            duration: state.duration,
+            seq: state.workerSeq
+          });
+          return;
+        }
+
         if (!state.monoSamples || cols < 2) return;
         const samples = state.monoSamples;
         const totalSamples = samples.length;
@@ -2185,7 +2644,19 @@
 
       function renderSpectrogramIfNeeded(forceImmediate = false) {
         const w = els.spectrogramCanvas.width;
-        if (!w || !state.monoSamples) return;
+        if (!w) return;
+        if (!state.largeFileMode && !state.monoSamples) return;
+
+        // Show / hide the COMPUTING overlay for the large-file path
+        if (state.largeFileMode) {
+          if (state.specWorkerPending) {
+            els.spectrogramComputing.classList.remove('hidden');
+          } else {
+            els.spectrogramComputing.classList.add('hidden');
+          }
+        } else {
+          els.spectrogramComputing.classList.add('hidden');
+        }
 
         const now = performance.now();
         if (state.fftDirty) {
@@ -2193,7 +2664,7 @@
           computeViewportFFTs(w);
           state.lastFftRenderMs = now;
         }
-        if (state.colorDirty) {
+        if (state.colorDirty && !state.specWorkerPending) {
           paintSpectrogramFromCache();
         }
       }
@@ -2721,6 +3192,7 @@
         }
 
         stopSourceNode();
+        exitLargeFileMode(); // ensure we clean up any previous large-file state
         const myLoadToken = ++state.loadToken;
         try {
           els.badgeLoading.classList.remove('hidden');
@@ -2728,10 +3200,35 @@
           const fileObj = entry.file || (entry.handle ? await entry.handle.getFile() : null);
           if (!fileObj) throw new Error('Track file unavailable');
 
-          const arrayBuf = await fileObj.arrayBuffer();
+          // Route large files to the streaming path immediately
+          if (fileObj.size >= LARGE_FILE_THRESHOLD) {
+            els.badgeLoading.classList.add('hidden');
+            loadLargeTrack(fileObj, entry.name, autoplay);
+            return;
+          }
+
+          let arrayBuf;
+          try {
+            arrayBuf = await fileObj.arrayBuffer();
+          } catch (oomErr) {
+            console.warn('arrayBuffer() failed, falling back to large-file mode:', oomErr);
+            showToast('Large file mode (decode fallback)');
+            els.badgeLoading.classList.add('hidden');
+            loadLargeTrack(fileObj, entry.name, autoplay);
+            return;
+          }
           if (myLoadToken !== state.loadToken) return;
 
-          const decoded = await audioCtx.decodeAudioData(arrayBuf);
+          let decoded;
+          try {
+            decoded = await audioCtx.decodeAudioData(arrayBuf);
+          } catch (decErr) {
+            console.warn('decodeAudioData failed, falling back to large-file mode:', decErr);
+            showToast('Large file mode (decode fallback)');
+            els.badgeLoading.classList.add('hidden');
+            loadLargeTrack(fileObj, entry.name, autoplay);
+            return;
+          }
           if (myLoadToken !== state.loadToken) return;
 
           applyLoadedBuffer(decoded, null, entry.name, autoplay);
@@ -2783,26 +3280,10 @@
       // External track loader for Android WebView (accepts URL, ArrayBuffer, or Blob/File)
       async function loadExternalTrack(source, displayName = 'EXTERNAL_AUDIO.WAV', autoplay = true, dirIndex = null, dirTotal = null) {
         stopSourceNode();
-        const myLoadToken = ++state.loadToken;
-        try {
-          els.badgeLoading.classList.remove('hidden');
-          ensureAudioGraph();
-          let arrayBuf;
-          if (source instanceof ArrayBuffer) {
-            arrayBuf = source;
-          } else if (source instanceof Blob) {
-            arrayBuf = await source.arrayBuffer();
-          } else if (typeof source === 'string') {
-            const resp = await fetch(source);
-            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-            arrayBuf = await resp.arrayBuffer();
-          } else {
-            throw new Error('Unsupported external track source');
-          }
-          if (myLoadToken !== state.loadToken) return;
-          const decoded = await audioCtx.decodeAudioData(arrayBuf);
-          if (myLoadToken !== state.loadToken) return;
+        exitLargeFileMode();
 
+        // Helper: update playlist metadata when dirIndex/dirTotal are provided
+        const applyDirMeta = () => {
           if (typeof dirIndex === 'number' && typeof dirTotal === 'number' && dirTotal > 0) {
             const clampedIdx = Math.max(0, Math.min(dirTotal - 1, dirIndex));
             state.playlist = Array.from({ length: dirTotal }, (_, i) => ({
@@ -2810,6 +3291,75 @@
             }));
             state.playlistIndex = clampedIdx;
           }
+        };
+
+        // Blob/File sources: use the streaming path for large files
+        if (source instanceof Blob) {
+          if (source.size >= LARGE_FILE_THRESHOLD) {
+            applyDirMeta();
+            loadLargeTrack(source, displayName, autoplay);
+            return;
+          }
+        }
+
+        // URL string sources: stream directly through the audio element (no fetch-to-RAM)
+        if (typeof source === 'string') {
+          applyDirMeta();
+          exitLargeFileMode(); // ensure clean state
+          state.largeFileMode = true;
+          state.currentFile   = null; // no File object for URL sources
+          ++state.loadToken;
+          try {
+            els.badgeLoading.classList.remove('hidden');
+            ensureAudioGraph();
+            if (state.largeBlobUrl) { URL.revokeObjectURL(state.largeBlobUrl); state.largeBlobUrl = null; }
+            els.audioEl.src = source;
+            await new Promise((resolve, reject) => {
+              const onMeta  = () => { cleanup(); resolve(); };
+              const onError = () => { cleanup(); reject(new Error('Audio element failed to load')); };
+              const cleanup = () => {
+                els.audioEl.removeEventListener('loadedmetadata', onMeta);
+                els.audioEl.removeEventListener('error', onError);
+              };
+              if (els.audioEl.readyState >= 1) { resolve(); return; }
+              els.audioEl.addEventListener('loadedmetadata', onMeta);
+              els.audioEl.addEventListener('error', onError);
+            });
+            if (!state.mediaSource) {
+              state.mediaSource = audioCtx.createMediaElementSource(els.audioEl);
+              state.mediaSourceConnected = false;
+            }
+            if (!state.mediaSourceConnected) {
+              state.mediaSource.connect(hp1);
+              state.mediaSourceConnected = true;
+            }
+            applyLoadedMeta(displayName, els.audioEl.duration);
+            applyBandpassFilters();
+            if (autoplay) startPlayback(0); else updateTransportVisuals();
+          } catch (err) {
+            console.error('loadExternalTrack URL error:', err);
+            showToast(`External load failed: ${displayName}`);
+          } finally {
+            els.badgeLoading.classList.add('hidden');
+          }
+          return;
+        }
+
+        // ArrayBuffer path — already fully in memory, use existing small-file pipeline
+        const myLoadToken = ++state.loadToken;
+        try {
+          els.badgeLoading.classList.remove('hidden');
+          ensureAudioGraph();
+          let arrayBuf;
+          if (source instanceof ArrayBuffer) {
+            arrayBuf = source;
+          } else {
+            throw new Error('Unsupported external track source');
+          }
+          if (myLoadToken !== state.loadToken) return;
+          const decoded = await audioCtx.decodeAudioData(arrayBuf);
+          if (myLoadToken !== state.loadToken) return;
+          applyDirMeta();
           applyLoadedBuffer(decoded, null, displayName, autoplay);
         } catch (err) {
           console.error('loadExternalTrack error:', err);
@@ -3309,9 +3859,50 @@
       ro.observe(els.spectrogramShell);
       window.addEventListener('resize', resizeCanvases);
 
+      // Spectrogram Web Worker — created once, reused across all large-file tracks
+      const _swBlob = new Blob([SPECTROGRAM_WORKER_CODE], { type: 'application/javascript' });
+      const _swUrl  = URL.createObjectURL(_swBlob);
+      const spectrogramWorker = new Worker(_swUrl);
+      URL.revokeObjectURL(_swUrl);
+      spectrogramWorker.onerror = (e) => {
+        console.error('Spectrogram worker error:', e);
+        state.specWorkerPending = false;
+        if (els.spectrogramComputing) els.spectrogramComputing.classList.add('hidden');
+      };
+      spectrogramWorker.onmessage = (e) => {
+        const msg = e.data;
+        if (msg.type === 'error') {
+          console.error('Spectrogram worker reported error:', msg.message);
+          state.specWorkerPending = false;
+          els.spectrogramComputing.classList.add('hidden');
+          return;
+        }
+        if (msg.type !== 'result') return;
+        if (msg.seq !== state.workerSeq) return; // stale — viewport moved on
+        state.specDbCache   = msg.data;
+        state.specCols      = _lastWorkerCols;
+        state.specCacheT0   = state.viewT0;
+        state.specCacheT1   = state.viewT1;
+        // Update sample rate / nyquist from worker decode if available
+        if (msg.sampleRate && msg.sampleRate !== state.sampleRate) {
+          state.sampleRate = msg.sampleRate;
+          state.nyquist    = Math.min(24000, msg.sampleRate * 0.5);
+          updateFreqAxisLabels();
+        }
+        state.fftDirty         = false;
+        state.colorDirty       = true;
+        state.specWorkerPending = false;
+        els.spectrogramComputing.classList.add('hidden');
+        paintSpectrogramFromCache();
+      };
+
       window.addEventListener('load', () => {
         resizeCanvases();
         requestAnimationFrame(animate);
+      });
+
+      window.addEventListener('beforeunload', () => {
+        if (state.largeBlobUrl) URL.revokeObjectURL(state.largeBlobUrl);
       });
     })();
   </script>

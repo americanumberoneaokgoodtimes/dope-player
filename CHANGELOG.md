@@ -60,6 +60,16 @@ All notable changes to Resonance — Industrial Spectrogram Audio Player are doc
   both with the matching transport button flash. Keys are ignored when focus is on an input,
   textarea, or button element.
 
+- **Large-file streaming (≥ 200 MB)** — Files at or above 200 MB now use a streaming
+  playback path (`MediaElementAudioSourceNode` via a hidden `<audio>` element) instead of
+  reading the entire file into RAM. A background Web Worker decodes only the visible viewport
+  of the file for spectrogram display, posting results back as the user pans/zooms. WAV files
+  are decoded directly from raw PCM bytes (no `decodeAudioData`); MP3, FLAC, and OGG files
+  use overlapping 2 MB chunks decoded via `OfflineAudioContext`. The denoiser AudioWorklet,
+  speed slider, bandpass filter, scrubber seek, and all transport controls work identically on
+  both paths. The small-path gains a try/catch fallback that activates the streaming path
+  automatically if `decodeAudioData` fails on any file, regardless of size.
+
 - **Slider 3 — Playback Speed fader** — Third vertical fader added to the fader rack. Maps the
   range 0.50× (bottom) to 2.00× (top) via an exponential curve (`2^(norm×2−1)`) so each half of
   the fader doubles or halves speed with a musically natural feel. Centre position (default) snaps
