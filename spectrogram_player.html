@@ -2031,6 +2031,7 @@
 
         // Bandpass Rectangular Selection
         selection: null,
+        spectral_selection: null,
         draftRect: null,
 
         // Spectrogram Quality & Display Settings
@@ -2265,6 +2266,27 @@
         }, 2100);
       }
 
+      async function readSafeHttpErrorDetail(resp) {
+        let rawText = '';
+        try {
+          rawText = await resp.text();
+        } catch (_) {
+          return resp.statusText || `HTTP ${resp.status}`;
+        }
+        const trimmed = (rawText || '').trim();
+        if (trimmed) {
+          try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed && typeof parsed === 'object') {
+              const msg = parsed.detail || parsed.error || parsed.message;
+              if (msg) return String(msg);
+            }
+          } catch (_) {}
+          return trimmed.length > 140 ? `${trimmed.slice(0, 140)}...` : trimmed;
+        }
+        return resp.statusText || `HTTP ${resp.status}`;
+      }
+
       function formatTimecode(sec) {
         const s = Math.max(0, sec);
         const hrs = Math.floor(s / 3600);
@@ -2374,6 +2396,7 @@
 
       function clearSelection(restartIfPlaying = false) {
         state.selection = null;
+        state.spectral_selection = null;
         state.draftRect = null;
         updateSelectionBadge();
         applyBandpassFilters();
@@ -3297,7 +3320,11 @@
           state.playbackStartOffset = getLiveCurrentTime();
           state.playbackStartCtxTime = audioCtx.currentTime;
           state.playbackSpeed = newSpeed;
-          state.bufferSource.playbackRate.setValueAtTime(newSpeed, audioCtx.currentTime);
+          if (typeof state.bufferSource.playbackRate.setValueAtTime === 'function') {
+            state.bufferSource.playbackRate.setValueAtTime(newSpeed, audioCtx.currentTime);
+          } else {
+            state.bufferSource.playbackRate.value = newSpeed;
+          }
         } else {
           state.playbackSpeed = newSpeed;
         }
@@ -3321,15 +3348,24 @@
         return prevSpeed;
       }
 
+      function computeDenoiseFilterParams(denoiseNorm) {
+        const d = Math.max(0, Math.min(1, Number(denoiseNorm) || 0));
+        return {
+          denoise: d,
+          windCutoffHz: d <= 0.005 ? 10 : (30 + d * 45),
+          hissShelfFreqHz: 12500,
+          hissGainDb: d <= 0.55 ? 0 : -15 * ((d - 0.55) / 0.45)
+        };
+      }
+
       function applyDenoiseParams() {
         if (!audioCtx || !windHpFilter || !hissShelfFilter) return;
         const now = audioCtx.currentTime;
-        const d = Math.max(0, Math.min(1, state.denoiseNorm));
+        const { denoise: d, windCutoffHz, hissShelfFreqHz, hissGainDb } = computeDenoiseFilterParams(state.denoiseNorm);
 
         // 1. Sub-Vocal Wind & Rumble Highpass Filter (10Hz bypass at 0%, 30Hz -> 75Hz for 1% -> 100%)
         //    Strictly capped at 75Hz so deep male vocal-trachea fundamentals (~80Hz+) stay intact
-        const windCutoff = d <= 0.005 ? 10 : (30 + d * 45);
-        windHpFilter.frequency.setTargetAtTime(windCutoff, now, 0.02);
+        windHpFilter.frequency.setTargetAtTime(windCutoffHz, now, 0.02);
 
         // 2. Real-time 2048-pt Vocal-Tract-Preserving STFT Denoiser Worklet Parameter
         if (denoiseWorkletNode) {
@@ -3338,7 +3374,7 @@
         }
 
         // 3. Ultrasonic Hiss Shelf (tames non-vocal air/static above 12.5kHz when denoise > 55%, preserving sibilants)
-        const hissGainDb = d <= 0.55 ? 0 : -15 * ((d - 0.55) / 0.45);
+        hissShelfFilter.frequency.setTargetAtTime(hissShelfFreqHz, now, 0.02);
         hissShelfFilter.gain.setTargetAtTime(hissGainDb, now, 0.025);
       }
 
@@ -3380,13 +3416,10 @@
         }
       }
 
-      function ensureAudioGraph() {
-        if (audioCtx) {
-          if (audioCtx.state === 'suspended') audioCtx.resume();
-          return;
-        }
-        const Ctx = window.AudioContext || window.webkitAudioContext;
-        audioCtx = new Ctx();
+      async function ensureAudioGraph(resumeIfSuspended = true) {
+        if (!audioCtx) {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          audioCtx = new Ctx();
 
         // Stereo Channel Routing Matrix (Upmix mono -> stereo first, then L+R, L, R, L-R)
         chStereoIn = audioCtx.createGain();
@@ -3490,16 +3523,31 @@
         applyDenoiseParams();
         applySpeedParams();
         initAudioWorklets();
+        }
+
+        if (resumeIfSuspended && audioCtx.state === 'suspended' && typeof audioCtx.resume === 'function') {
+          let resumeTimer = null;
+          try {
+            await Promise.race([
+              Promise.resolve(audioCtx.resume()),
+              new Promise((resolve) => { resumeTimer = setTimeout(resolve, 500); })
+            ]);
+          } catch (_) {
+          } finally {
+            if (resumeTimer !== null) clearTimeout(resumeTimer);
+          }
+        }
       }
 
       function applyBandpassFilters() {
         if (!audioCtx) return;
         const now = audioCtx.currentTime;
         const nyq = Math.min(24000, audioCtx.sampleRate * 0.495);
+        const sel = getActiveSpectralSelection();
 
-        if (state.selection) {
-          const fLow = Math.max(20, Math.min(nyq - 120, state.selection.f0));
-          const fHigh = Math.max(fLow + 45, Math.min(nyq, state.selection.f1));
+        if (sel) {
+          const fLow = Math.max(20, Math.min(nyq - 120, sel.f0));
+          const fHigh = Math.max(fLow + 45, Math.min(nyq, sel.f1));
           hp1.frequency.setTargetAtTime(fLow, now, 0.012);
           hp2.frequency.setTargetAtTime(fLow, now, 0.012);
           lp1.frequency.setTargetAtTime(fHigh, now, 0.012);
@@ -3527,24 +3575,28 @@
         }
       }
 
-      function startPlayback(offsetSec = 0) {
+      async function startPlayback(offsetSec = 0) {
         if (!state.isStreamMode && !state.audioBuffer) return;
-        ensureAudioGraph();
         stopSourceNode();
+        const myToken = ++state.playbackToken;
+        await ensureAudioGraph(true);
+        if (myToken !== state.playbackToken) return;
+        if (!state.isStreamMode && !state.audioBuffer) return;
+
         applyChannelRouting();
         applyBandpassFilters();
 
-        const myToken = ++state.playbackToken;
         let startPos = Math.max(0, Math.min(offsetSec, Math.max(0, state.duration - 0.005)));
+        const sel = getActiveSpectralSelection();
 
-        if (state.selection) {
-          const selT0 = Math.max(0, state.selection.t0);
-          const selT1 = Math.min(state.duration, Math.max(selT0 + 0.04, state.selection.t1));
+        if (sel) {
+          const selT0 = Math.max(0, sel.t0);
+          const selT1 = Math.min(state.duration, Math.max(selT0 + 0.04, sel.t1));
           if (startPos < selT0 || startPos >= selT1) startPos = selT0;
         }
 
         if (state.isStreamMode) {
-          els.streamAudio.loop = (!state.selection && state.playMode === 'RPT');
+          els.streamAudio.loop = (!sel && state.playMode === 'RPT');
           applySpeedParams();
           state.currentTime = startPos;
           state.isPlaying = true;
@@ -3590,9 +3642,9 @@
         src.playbackRate.value = state.playbackSpeed;
         src.connect(chStereoIn);
 
-        if (state.selection) {
-          const selT0 = Math.max(0, state.selection.t0);
-          const selT1 = Math.min(state.duration, Math.max(selT0 + 0.04, state.selection.t1));
+        if (sel) {
+          const selT0 = Math.max(0, sel.t0);
+          const selT1 = Math.min(state.duration, Math.max(selT0 + 0.04, sel.t1));
           src.loop = true;
           src.loopStart = selT0;
           src.loopEnd = selT1;
@@ -3604,7 +3656,7 @@
 
         src.onended = () => {
           if (myToken !== state.playbackToken) return;
-          if (!state.isPlaying || src.loop || state.selection) return;
+          if (!state.isPlaying || src.loop || getActiveSpectralSelection()) return;
           state.bufferSource = null;
           handleNaturalTrackEnd();
         };
@@ -3676,7 +3728,9 @@
         }
         if (state.playMode === 'SHF') {
           if (state.playlist.length > 1) {
-            if (!state.usingLocalPlaylist && window.AndroidBridge &&
+            if (!state.usingLocalPlaylist &&
+                typeof state.playlist[state.playlistIndex]?.demoId !== 'number' &&
+                window.AndroidBridge &&
                 typeof window.AndroidBridge.loadTrackByIndex !== 'function' &&
                 typeof window.AndroidBridge.loadNextTrack === 'function') {
               try {
@@ -3694,7 +3748,9 @@
         // Mode === 'OFF': auto-advance through directory until the last file finishes, then stop cleanly
         if (state.playlist.length > 1 && state.playlistIndex < state.playlist.length - 1) {
           const nextIdx = state.playlistIndex + 1;
-          if (!state.usingLocalPlaylist && window.AndroidBridge &&
+          if (!state.usingLocalPlaylist &&
+              typeof state.playlist[state.playlistIndex]?.demoId !== 'number' &&
+              window.AndroidBridge &&
               typeof window.AndroidBridge.loadTrackByIndex !== 'function' &&
               typeof window.AndroidBridge.loadNextTrack === 'function') {
             try {
@@ -4054,6 +4110,7 @@
         state.viewF0 = state.minFreq;
         state.viewF1 = state.nyquist;
         state.selection = null;
+        state.spectral_selection = null;
         state.draftRect = null;
 
         els.filenameDisplay.textContent = state.filename;
@@ -4427,10 +4484,15 @@
           setSpecLoadProgress(0.06);
           const resp = await fetch(url, { signal: ctrl.signal });
           if (!resp.ok) {
+            const detail = await readSafeHttpErrorDetail(resp);
             state.serverSpecUrl = null;
             state.fftDirty = false;
             setSpecLoadProgress(0);
-            showToast('Live FFT mode (install ffmpeg for full-file 4GB FLAC/MP3 view)');
+            if (resp.status === 503) {
+              showToast('Live FFT mode (install ffmpeg for full-file 4GB FLAC/MP3 view)');
+            } else {
+              showToast(`Server spectrogram failed — using Live FFT: ${detail}`);
+            }
             return;
           }
           const actualCols = parseInt(resp.headers.get('X-Spec-Cols') || String(reqCols), 10);
@@ -5525,6 +5587,7 @@
               clickedF <= state.selection.f1;
             if (!inside) {
               state.selection = null;
+              state.spectral_selection = null;
               updateSelectionBadge();
             }
           }
@@ -5590,6 +5653,7 @@
           const targetT = norm * state.duration;
           if (state.selection && (targetT < state.selection.t0 || targetT > state.selection.t1)) {
             state.selection = null;
+            state.spectral_selection = null;
             updateSelectionBadge();
             applyBandpassFilters();
           }
@@ -5961,27 +6025,223 @@
         }, 'image/png');
       }
 
+      function shouldEngageExportLimiter(volumePercent, eqGains) {
+        if ((Number(volumePercent) || 0) > 100) return true;
+        return Array.isArray(eqGains) && eqGains.some((g) => (Number(g) || 0) > 0);
+      }
+
+      function getActiveSpectralSelection() {
+        return state.selection || state.spectral_selection || null;
+      }
+
+      function applySpectralRoiMaskToChannels(channels, sampleRate, fLow, fHigh) {
+        if (!Array.isArray(channels) || !channels.length) return [];
+        const N = 2048;
+        const H = 512;
+        const halfN = N >> 1;
+        const bins = halfN + 1;
+        const sr = (Number(sampleRate) > 0) ? Number(sampleRate) : 48000;
+        const hzPerBin = sr / N;
+        const lo = Math.max(0, Number(fLow) || 0);
+        const hi = Math.max(lo, Number(fHigh) || (sr * 0.5));
+
+        const anaWin = new Float32Array(N);
+        const synWin = new Float32Array(N);
+        const bitRev = new Uint16Array(N);
+        const cosTbl = new Float32Array(halfN);
+        const sinTbl = new Float32Array(halfN);
+        const logN = 11;
+        for (let i = 0; i < N; i++) {
+          const hann = 0.5 * (1 - Math.cos((2 * Math.PI * i) / N));
+          const sw = Math.sqrt(Math.max(0, hann));
+          anaWin[i] = sw;
+          synWin[i] = 0.5 * sw;
+          let rev = 0, x = i;
+          for (let b = 0; b < logN; b++) { rev = (rev << 1) | (x & 1); x >>= 1; }
+          bitRev[i] = rev;
+        }
+        for (let i = 0; i < halfN; i++) {
+          const a = (-2 * Math.PI * i) / N;
+          cosTbl[i] = Math.cos(a);
+          sinTbl[i] = Math.sin(a);
+        }
+
+        const mask = new Float32Array(bins);
+        for (let k = 0; k < bins; k++) {
+          const f = k * hzPerBin;
+          if (k === 0 && lo > 0) {
+            mask[k] = 0;
+          } else if (f >= lo && f <= hi) {
+            mask[k] = 1;
+          } else if (f >= lo - hzPerBin && f < lo) {
+            const u = (f - (lo - hzPerBin)) / hzPerBin;
+            mask[k] = 0.5 * (1 - Math.cos(Math.PI * u));
+          } else if (f > hi && f <= hi + hzPerBin) {
+            const u = (hi + hzPerBin - f) / hzPerBin;
+            mask[k] = 0.5 * (1 - Math.cos(Math.PI * u));
+          } else {
+            mask[k] = 0;
+          }
+        }
+
+        const fft = (re, im, inverse) => {
+          for (let i = 0; i < N; i++) {
+            const j = bitRev[i];
+            if (j > i) {
+              let t = re[i]; re[i] = re[j]; re[j] = t;
+              t = im[i]; im[i] = im[j]; im[j] = t;
+            }
+          }
+          const sign = inverse ? -1 : 1;
+          for (let size = 2; size <= N; size <<= 1) {
+            const half = size >> 1;
+            const step = N / size;
+            for (let i = 0; i < N; i += size) {
+              let tbl = 0;
+              for (let j = i; j < i + half; j++) {
+                const k = j + half;
+                const wr = cosTbl[tbl];
+                const wi = sign * sinTbl[tbl];
+                const tr = re[k] * wr - im[k] * wi;
+                const ti = re[k] * wi + im[k] * wr;
+                re[k] = re[j] - tr;
+                im[k] = im[j] - ti;
+                re[j] += tr;
+                im[j] += ti;
+                tbl += step;
+              }
+            }
+          }
+          if (inverse) {
+            const invN = 1 / N;
+            for (let i = 0; i < N; i++) { re[i] *= invN; im[i] *= invN; }
+          }
+        };
+
+        const padLead = N - H;
+        const re = new Float32Array(N);
+        const im = new Float32Array(N);
+
+        return channels.map((src) => {
+          const len = src ? src.length : 0;
+          const out = new Float32Array(len);
+          if (len === 0) return out;
+          for (let start = 0; start < padLead + len; start += H) {
+            for (let i = 0; i < N; i++) {
+              const idx = start + i - padLead;
+              re[i] = (idx >= 0 && idx < len) ? src[idx] * anaWin[i] : 0;
+              im[i] = 0;
+            }
+            fft(re, im, false);
+            for (let k = 0; k < bins; k++) {
+              const g = mask[k];
+              re[k] *= g;
+              im[k] *= g;
+              if (k > 0 && k < halfN) {
+                const mirror = N - k;
+                re[mirror] *= g;
+                im[mirror] *= g;
+              }
+            }
+            fft(re, im, true);
+            for (let i = 0; i < N; i++) {
+              const idx = start + i - padLead;
+              if (idx >= 0 && idx < len) {
+                out[idx] += re[i] * synWin[i];
+              }
+            }
+          }
+          return out;
+        });
+      }
+
+      function runWorkletProcessorOffline(workletCode, processorName, channels, sr, paramValues = {}) {
+        if (!Array.isArray(channels) || !channels.length) return [];
+        const registered = {};
+        class LocalAudioWorkletProcessor {
+          constructor() {
+            this.port = { onmessage: null, postMessage() {} };
+          }
+        }
+        const registerProcessor = (name, cls) => {
+          registered[name] = cls;
+        };
+        new Function('AudioWorkletProcessor', 'registerProcessor', 'sampleRate', workletCode)(
+          LocalAudioWorkletProcessor,
+          registerProcessor,
+          Number(sr) > 0 ? Number(sr) : 48000
+        );
+        const ProcessorCls = registered[processorName];
+        if (!ProcessorCls) {
+          return channels.map((ch) => new Float32Array(ch));
+        }
+        const proc = new ProcessorCls();
+        const nFrames = channels[0].length;
+        const numCh = channels.length;
+        const outChannels = channels.map(() => new Float32Array(nFrames));
+        const paramsObj = {};
+        if (Array.isArray(ProcessorCls.parameterDescriptors)) {
+          for (const desc of ProcessorCls.parameterDescriptors) {
+            paramsObj[desc.name] = new Float32Array([Number(desc.defaultValue) || 0]);
+          }
+        }
+        if (paramValues && typeof paramValues === 'object') {
+          for (const [k, v] of Object.entries(paramValues)) {
+            paramsObj[k] = new Float32Array([Number(v) || 0]);
+          }
+        }
+        const BLOCK = 128;
+        const inBlocks = Array.from({ length: numCh }, () => new Float32Array(BLOCK));
+        const outBlocks = Array.from({ length: numCh }, () => new Float32Array(BLOCK));
+        for (let pos = 0; pos < nFrames; pos += BLOCK) {
+          const count = Math.min(BLOCK, nFrames - pos);
+          for (let c = 0; c < numCh; c++) {
+            inBlocks[c].set(channels[c].subarray(pos, pos + count), 0);
+            if (count < BLOCK) inBlocks[c].fill(0, count);
+            outBlocks[c].fill(0);
+          }
+          proc.process([inBlocks], [outBlocks], paramsObj);
+          for (let c = 0; c < numCh; c++) {
+            outChannels[c].set(outBlocks[c].subarray(0, count), pos);
+          }
+        }
+        return outChannels;
+      }
+
       async function exportFilteredAudioWav() {
+        const roi = getActiveSpectralSelection();
         if (!state.audioBuffer) {
           if (state.serverExportUrl) {
-            const t0 = state.selection ? state.selection.t0 : 0;
-            const t1 = state.selection ? state.selection.t1 : state.duration;
+            const dur = Math.max(0.1, Number(state.duration) || 0.1);
+            const nyq = Math.min(24000, (Number(state.sampleRate) || 48000) * 0.495);
+            const t0 = roi ? Math.max(0, Math.min(dur, Number(roi.t0) || 0)) : 0;
+            const t1 = roi ? Math.min(dur, Math.max(t0 + 0.05, Number(roi.t1) || dur)) : state.duration;
+            const fLow = roi ? Math.max(20, Math.min(nyq - 120, Number(roi.f0) || 20)) : 0;
+            const fHigh = roi ? Math.max(fLow + 45, Math.min(nyq, Number(roi.f1) || nyq)) : 0;
             const chMode = CHANNEL_MODES[state.channelModeIdx] || 'L+R';
+            const speed = Math.max(0.25, Math.min(2.0, Number(state.playbackSpeed) || 1.0));
             const params = new URLSearchParams({
               t0: t0.toFixed(4),
               t1: t1.toFixed(4),
-              f0: state.selection ? state.selection.f0.toFixed(1) : '0',
-              f1: state.selection ? state.selection.f1.toFixed(1) : '0',
+              f0: roi ? fLow.toFixed(1) : '0',
+              f1: roi ? fHigh.toFixed(1) : '0',
               ch: chMode,
-              speed: state.playbackSpeed.toFixed(3),
+              speed: speed.toFixed(3),
               vol: String(state.volumePercent),
-              eq: state.eqGains.map((g) => g.toFixed(1)).join(',')
+              eq: state.eqGains.map((g) => (Number(g) || 0).toFixed(1)).join(',')
             });
             showToast('Rendering server-side filtered WAV...');
             try {
               const resp = await fetch(`${state.serverExportUrl}?${params.toString()}`);
               if (!resp.ok) {
-                showToast('Server export requires ffmpeg');
+                const detail = await readSafeHttpErrorDetail(resp);
+                if (resp.status === 503) {
+                  showToast('Server export requires ffmpeg');
+                } else if (resp.status === 400) {
+                  showToast(`Invalid export parameters: ${detail}`);
+                } else {
+                  showToast(`Server WAV export failed: ${detail}`);
+                }
                 return;
               }
               const blob = await resp.blob();
@@ -5989,7 +6249,7 @@
               const a = document.createElement('a');
               const cleanName = state.filename.replace(/\.[^.]+$/, '').toLowerCase();
               a.href = url;
-              a.download = `${cleanName}_${state.selection ? 'bandpass' : 'filtered'}.wav`;
+              a.download = `${cleanName}_${roi ? 'bandpass' : 'filtered'}.wav`;
               a.click();
               setTimeout(() => URL.revokeObjectURL(url), 1500);
               showToast('Exported server-filtered WAV');
@@ -6004,23 +6264,44 @@
         }
         try {
           const sr = state.audioBuffer.sampleRate;
-          const t0 = state.selection ? state.selection.t0 : 0;
-          const t1 = state.selection ? state.selection.t1 : state.duration;
+          const dur = Math.max(0.1, Number(state.duration) || state.audioBuffer.duration || 0.1);
+          const nyq = Math.min(24000, sr * 0.495);
+          const t0 = roi ? Math.max(0, Math.min(dur, Number(roi.t0) || 0)) : 0;
+          const t1 = roi ? Math.min(dur, Math.max(t0 + 0.05, Number(roi.t1) || dur)) : state.audioBuffer.duration;
+          const fLow = roi ? Math.max(20, Math.min(nyq - 120, Number(roi.f0) || 20)) : 10;
+          const fHigh = roi ? Math.max(fLow + 45, Math.min(nyq, Number(roi.f1) || nyq)) : nyq;
+
           const startFrame = Math.max(0, Math.floor(t0 * sr));
           const endFrame = Math.min(state.audioBuffer.length, Math.max(startFrame + 64, Math.ceil(t1 * sr)));
-          const frameCount = endFrame - startFrame;
+          const inFrameCount = Math.max(1, endFrame - startFrame);
+          const speed = Math.max(0.25, Math.min(2.0, Number(state.playbackSpeed) || 1.0));
+          const outFrameCount = Math.max(64, Math.ceil(inFrameCount / speed));
           const numCh = state.audioBuffer.numberOfChannels;
+
+          const { denoise: d, windCutoffHz, hissShelfFreqHz, hissGainDb } = computeDenoiseFilterParams(state.denoiseNorm);
+          const wantPitchWorklet = Math.abs(speed - 1.0) >= 0.01;
+          const wantDenoiseWorklet = d > 0.001;
 
           showToast('Rendering filtered WAV clip...');
           const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-          const offCtx = new OfflineCtx(2, frameCount, sr);
-          const clipBuf = offCtx.createBuffer(numCh, frameCount, sr);
+          const offCtx = new OfflineCtx(2, outFrameCount + (wantPitchWorklet ? 8192 : 0), sr);
+
+          let clipChannels = [];
           for (let ch = 0; ch < numCh; ch++) {
-            clipBuf.copyToChannel(state.audioBuffer.getChannelData(ch).subarray(startFrame, endFrame), ch);
+            clipChannels.push(new Float32Array(state.audioBuffer.getChannelData(ch).subarray(startFrame, endFrame)));
+          }
+          if (roi) {
+            clipChannels = applySpectralRoiMaskToChannels(clipChannels, sr, fLow, fHigh);
+          }
+
+          const clipBuf = offCtx.createBuffer(numCh, inFrameCount, sr);
+          for (let ch = 0; ch < numCh; ch++) {
+            clipBuf.copyToChannel(clipChannels[ch], ch);
           }
 
           const src = offCtx.createBufferSource();
           src.buffer = clipBuf;
+          src.playbackRate.value = speed;
 
           // Stereo upmix + Channel matrix
           const stereoIn = offCtx.createGain();
@@ -6039,16 +6320,14 @@
           sp.connect(gLL, 0); sp.connect(gLR, 0); sp.connect(gRL, 1); sp.connect(gRR, 1);
           gLL.connect(mg, 0, 0); gRL.connect(mg, 0, 0); gLR.connect(mg, 0, 1); gRR.connect(mg, 0, 1);
 
-          // 24dB/oct Bandpass
-          const nyq = Math.min(24000, sr * 0.495);
-          const fLow = state.selection ? Math.max(20, Math.min(nyq - 120, state.selection.f0)) : 10;
-          const fHigh = state.selection ? Math.max(fLow + 45, Math.min(nyq, state.selection.f1)) : nyq;
+          // 24dB/oct Bandpass (full-band when speed !== 1.0 since STFT ROI already masked pre-speed source)
+          const applyBiquadRoi = Boolean(roi && !wantPitchWorklet);
           const oHp1 = offCtx.createBiquadFilter(), oHp2 = offCtx.createBiquadFilter();
           const oLp1 = offCtx.createBiquadFilter(), oLp2 = offCtx.createBiquadFilter();
           oHp1.type = oHp2.type = 'highpass'; oHp1.Q.value = oHp2.Q.value = 0.7071;
           oLp1.type = oLp2.type = 'lowpass';  oLp1.Q.value = oLp2.Q.value = 0.7071;
-          oHp1.frequency.value = oHp2.frequency.value = fLow;
-          oLp1.frequency.value = oLp2.frequency.value = fHigh;
+          oHp1.frequency.value = oHp2.frequency.value = applyBiquadRoi ? fLow : 10;
+          oLp1.frequency.value = oLp2.frequency.value = applyBiquadRoi ? fHigh : nyq;
 
           src.connect(stereoIn);
           mg.connect(oHp1);
@@ -6067,23 +6346,86 @@
             tail = eq;
           });
 
-          const d = Math.max(0, Math.min(1, state.denoiseNorm));
           const oWindHp = offCtx.createBiquadFilter();
           oWindHp.type = 'highpass';
           oWindHp.Q.value = 0.7071;
-          oWindHp.frequency.value = d <= 0.005 ? 10 : (45 + d * 140);
+          oWindHp.frequency.value = windCutoffHz;
           const oHissShelf = offCtx.createBiquadFilter();
           oHissShelf.type = 'highshelf';
-          oHissShelf.frequency.value = 12500;
-          oHissShelf.gain.value = d <= 0.60 ? 0 : -18 * ((d - 0.60) / 0.40);
+          oHissShelf.frequency.value = hissShelfFreqHz;
+          oHissShelf.gain.value = hissGainDb;
           tail.connect(oWindHp);
-          oWindHp.connect(oHissShelf);
+
+          let pitchWorkletConnected = false;
+          let denoiseWorkletConnected = false;
+          let oDenoiseNode = null;
+          let oPitchNode = null;
+
+          if ((wantDenoiseWorklet || wantPitchWorklet) && offCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+            let dUrl = null;
+            let pUrl = null;
+            try {
+              if (wantDenoiseWorklet) {
+                const dBlob = new Blob([DENOISE_WORKLET_CODE], { type: 'application/javascript' });
+                dUrl = URL.createObjectURL(dBlob);
+                await offCtx.audioWorklet.addModule(dUrl);
+                oDenoiseNode = new AudioWorkletNode(offCtx, 'spectral-denoiser', {
+                  numberOfInputs: 1,
+                  numberOfOutputs: 1,
+                  outputChannelCount: [2]
+                });
+                const dp = oDenoiseNode.parameters && oDenoiseNode.parameters.get('denoise');
+                if (dp) {
+                  if (typeof dp.setValueAtTime === 'function') dp.setValueAtTime(d, 0);
+                  dp.value = d;
+                }
+              }
+              if (wantPitchWorklet) {
+                const pBlob = new Blob([PITCH_SHIFTER_WORKLET_CODE], { type: 'application/javascript' });
+                pUrl = URL.createObjectURL(pBlob);
+                await offCtx.audioWorklet.addModule(pUrl);
+                oPitchNode = new AudioWorkletNode(offCtx, 'wsola-pitch-compensator', {
+                  numberOfInputs: 1,
+                  numberOfOutputs: 1,
+                  outputChannelCount: [2]
+                });
+                const pp = oPitchNode.parameters && oPitchNode.parameters.get('pitchRatio');
+                if (pp) {
+                  const ratio = 1.0 / speed;
+                  if (typeof pp.setValueAtTime === 'function') pp.setValueAtTime(ratio, 0);
+                  pp.value = ratio;
+                }
+              }
+              denoiseWorkletConnected = Boolean(oDenoiseNode);
+              pitchWorkletConnected = Boolean(oPitchNode);
+            } catch (wErr) {
+              console.warn('Offline AudioWorklet unavailable; using fallback:', wErr);
+              oDenoiseNode = null;
+              oPitchNode = null;
+              denoiseWorkletConnected = false;
+              pitchWorkletConnected = false;
+            } finally {
+              if (dUrl) try { URL.revokeObjectURL(dUrl); } catch (_) {}
+              if (pUrl) try { URL.revokeObjectURL(pUrl); } catch (_) {}
+            }
+          }
+
+          let dspTail = oWindHp;
+          if (denoiseWorkletConnected && oDenoiseNode) {
+            dspTail.connect(oDenoiseNode);
+            dspTail = oDenoiseNode;
+          }
+          if (pitchWorkletConnected && oPitchNode) {
+            dspTail.connect(oPitchNode);
+            dspTail = oPitchNode;
+          }
+          dspTail.connect(oHissShelf);
 
           const gainNode = offCtx.createGain();
-          gainNode.gain.value = Math.min(3.0, state.volumePercent / 100);
+          gainNode.gain.value = Math.min(3.0, (Number(state.volumePercent) || 0) / 100);
           oHissShelf.connect(gainNode);
 
-          if (state.volumePercent > 100) {
+          if (shouldEngageExportLimiter(state.volumePercent, state.eqGains)) {
             const limiter = offCtx.createDynamicsCompressor();
             limiter.threshold.value = -1.0;
             limiter.knee.value = 2.0;
@@ -6098,9 +6440,17 @@
           src.start(0);
 
           const rendered = await offCtx.startRendering();
-          const L = rendered.getChannelData(0);
-          const R = rendered.getChannelData(1);
-          const dataBytes = frameCount * 4;
+          const trimOffset = pitchWorkletConnected ? 8192 : 0;
+          let L = rendered.getChannelData(0).subarray(trimOffset, trimOffset + outFrameCount);
+          let R = rendered.getChannelData(1).subarray(trimOffset, trimOffset + outFrameCount);
+
+          if (wantDenoiseWorklet && !denoiseWorkletConnected) {
+            const denoised = runWorkletProcessorOffline(DENOISE_WORKLET_CODE, 'spectral-denoiser', [L, R], sr, { denoise: d });
+            L = denoised[0];
+            R = denoised[1];
+          }
+
+          const dataBytes = outFrameCount * 4;
           const wavBuf = new ArrayBuffer(44 + dataBytes);
           const dv = new DataView(wavBuf);
           const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
@@ -6120,9 +6470,11 @@
           dv.setUint32(40, dataBytes, true);
 
           let pos = 44;
-          for (let i = 0; i < frameCount; i++) {
-            const sl = Math.max(-1, Math.min(1, L[i]));
-            const srVal = Math.max(-1, Math.min(1, R[i]));
+          for (let i = 0; i < outFrameCount; i++) {
+            const s0 = i < L.length ? L[i] : 0;
+            const s1 = i < R.length ? R[i] : 0;
+            const sl = Math.max(-1, Math.min(1, s0));
+            const srVal = Math.max(-1, Math.min(1, s1));
             dv.setInt16(pos, sl < 0 ? sl * 32768 : sl * 32767, true);
             dv.setInt16(pos + 2, srVal < 0 ? srVal * 32768 : srVal * 32767, true);
             pos += 4;
@@ -6133,10 +6485,10 @@
           const a = document.createElement('a');
           const cleanName = state.filename.replace(/\.[^.]+$/, '').toLowerCase();
           a.href = url;
-          a.download = `${cleanName}_${state.selection ? 'bandpass' : 'filtered'}.wav`;
+          a.download = `${cleanName}_${roi ? 'bandpass' : 'filtered'}.wav`;
           a.click();
           setTimeout(() => URL.revokeObjectURL(url), 1500);
-          showToast(`Exported ${(frameCount / sr).toFixed(2)}s Filtered WAV`);
+          showToast(`Exported ${(outFrameCount / sr).toFixed(2)}s Filtered WAV`);
         } catch (err) {
           console.error('exportFilteredAudioWav error:', err);
           showToast('WAV export failed');
@@ -6258,6 +6610,7 @@
         state.filename = displayName.toUpperCase();
         state.currentTime = 0;
         state.selection = null;
+        state.spectral_selection = null;
         state.draftRect = null;
 
         if (opts.isObjectUrl) state.streamObjectUrl = srcUrl;
@@ -6420,7 +6773,7 @@
         try {
           els.badgeLoading.classList.remove('hidden');
           setAudioLoadProgress(0.08);
-          ensureAudioGraph();
+          await ensureAudioGraph(false);
           const fileObj = entry.file || (entry.handle ? await entry.handle.getFile() : null);
           if (!fileObj) throw new Error('Track file unavailable');
 
@@ -6528,7 +6881,7 @@
         try {
           els.badgeLoading.classList.remove('hidden');
           setAudioLoadProgress(0.08);
-          ensureAudioGraph();
+          await ensureAudioGraph(false);
 
           if (typeof dirIndex === 'number' && typeof dirTotal === 'number' && dirTotal > 0) {
             const clampedIdx = Math.max(0, Math.min(dirTotal - 1, dirIndex));
@@ -6636,7 +6989,11 @@
         loadExternalTrack,
         isUsingLocalPlaylist: () => state.usingLocalPlaylist,
         setServerPlaylist: (tracks) => {
-          if (!Array.isArray(tracks) || !tracks.length) return;
+          if (!Array.isArray(tracks) || !tracks.length) {
+            state.hasServerPlaylist = false;
+            updateDirectoryDepthBar();
+            return;
+          }
           state.hasServerPlaylist = true;
           if (!state.usingLocalPlaylist) {
             state.playlist = tracks.map((t) => ({

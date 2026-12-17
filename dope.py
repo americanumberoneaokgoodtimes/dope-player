@@ -37,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 import webbrowser
 
@@ -85,6 +86,41 @@ def refresh_runtime_dependencies() -> None:
 # windowing (-92 dB sidelobe rejection) and exact coherent gain normalization.
 _FFT_TABLES: dict[int, dict] = {}
 _FFT_TABLE_LOCK = threading.Lock()
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_PATH_PREFIX_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/)(?:[^\s:'\",;<>|/\\]+[\\/])*([^\s:'\",;<>|/\\]+)")
+
+
+def _sanitize_ffmpeg_stderr_tail(
+    stderr: bytes | str | None,
+    max_lines: int = 4,
+    max_chars: int = 280,
+) -> str:
+    """Strip ANSI/control chars and directory prefixes from ffmpeg stderr, keeping tail context."""
+    if not stderr:
+        return ""
+    if isinstance(stderr, (bytes, bytearray)):
+        text = bytes(stderr).decode("utf-8", errors="replace")
+    else:
+        text = str(stderr)
+    text = _ANSI_RE.sub("", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned_lines: list[str] = []
+    for raw_line in text.split("\n"):
+        line = _CTRL_RE.sub("", raw_line).strip()
+        if not line:
+            continue
+        line = _PATH_PREFIX_RE.sub(r"\1", line)
+        cleaned_lines.append(line)
+    if not cleaned_lines:
+        return ""
+    tail_lines = cleaned_lines[-max(1, max_lines) :]
+    joined = " | ".join(tail_lines)
+    if max_chars > 0 and len(joined) > max_chars:
+        if max_chars > 3:
+            return "..." + joined[-(max_chars - 3) :]
+        return joined[-max_chars:]
+    return joined
 
 
 def _natural_sort_key(text: str) -> list:
@@ -560,6 +596,85 @@ def _build_accurate_ffmpeg_seek_cmd(
     ]
 
 
+def _build_accurate_ffmpeg_export_cmd(
+    file_path: Path,
+    t0: float,
+    t1: float,
+    f0: float,
+    f1: float,
+    ch_mode: str = "L+R",
+    speed: float = 1.0,
+    vol_pct: float = 100.0,
+    eq_gains: list[float] | None = None,
+) -> list[str]:
+    """
+    Build sample-accurate FFmpeg export command with two-stage coarse-plus-fine seeking:
+      - Pre-input `-ss` (t0 - 2.0s) when t0 > 2.0s for fast keyframe jump.
+      - In-graph `atrim` + `asetpts=PTS-STARTPTS` after EQ/filters and before `atempo`
+        so 2.0s lead-in settles IIR transients and `atempo` PTS scaling never shifts seek.
+    """
+    ch_mode = _normalize_channel_mode(ch_mode)
+    eq_list = list(eq_gains or [])
+    export_dur = max(0.05, t1 - t0)
+    lead_in = 2.0
+    if t0 > lead_in:
+        coarse: float | None = t0 - lead_in
+        fine = lead_in
+    else:
+        coarse = None
+        fine = t0
+
+    filters: list[str] = ["aformat=sample_fmts=fltp"]
+    if ch_mode == "L":
+        filters.append("pan=stereo|c0=c0|c1=c0")
+    elif ch_mode == "R":
+        filters.append("pan=stereo|c0=c1|c1=c1")
+    elif ch_mode == "L-R":
+        filters.append("pan=stereo|c0=0.7*c0-0.7*c1|c1=0.7*c0-0.7*c1")
+
+    if f0 > 20.0:
+        for _ in range(4):
+            filters.append(f"highpass=f={f0:.1f}")
+    if f1 > f0 + 40.0 and f1 < 23900.0:
+        for _ in range(4):
+            filters.append(f"lowpass=f={f1:.1f}")
+
+    eq_freqs = [60, 170, 350, 1000, 2500, 5000, 10000, 16000]
+    for freq, g in zip(eq_freqs, eq_list):
+        if abs(g) >= 0.25:
+            filters.append(f"equalizer=f={freq}:t=q:w=1.4:g={g:.2f}")
+
+    filters.append(f"atrim=start={fine:.4f}:duration={export_dur:.4f}")
+    filters.append("asetpts=PTS-STARTPTS")
+
+    if abs(speed - 1.0) >= 0.01:
+        if speed < 0.5:
+            filters.append("atempo=0.5")
+            filters.append(f"atempo={speed / 0.5:.4f}")
+        else:
+            filters.append(f"atempo={speed:.4f}")
+
+    if abs(vol_pct - 100.0) >= 0.5:
+        filters.append(f"volume={vol_pct / 100.0:.4f}")
+
+    if vol_pct > 100.0 or any(g > 0.0 for g in eq_list):
+        filters.append("alimiter=limit=0.99:level=disabled")
+
+    cmd = [FFMPEG_BIN, "-v", "error"]
+    if coarse is not None:
+        cmd.extend(["-ss", f"{coarse:.4f}"])
+    cmd.extend(["-i", str(file_path), "-vn", "-map_metadata", "-1"])
+    if filters:
+        cmd.extend(["-af", ",".join(filters)])
+    cmd.extend([
+        "-t", f"{(export_dur / speed) + 0.1:.4f}",
+        "-c:a", "pcm_s16le",
+        "-f", "wav",
+        "pipe:1",
+    ])
+    return cmd
+
+
 def prepare_server_spectrogram_stream(
     file_path: Path,
     t0: float,
@@ -568,11 +683,16 @@ def prepare_server_spectrogram_stream(
     info: dict,
     fft_size: int = SPEC_FFT_SIZE,
     channel_mode: str = "L+R",
+    cancel_event: threading.Event | None = None,
+    error_out: dict | None = None,
 ):
     """
     Prepare a sample-accurate viewport spectrogram stream for arbitrarily large (4+ GB) files.
     Returns (actual_cols, bins, analysis_sr, t0, t1, chunk_iterator) or None.
     """
+    if cancel_event is None:
+        cancel_event = threading.Event()
+
     tbl = _get_fft_tables(fft_size)
     n = tbl["size"]
     bins = tbl["bins"]
@@ -609,6 +729,8 @@ def prepare_server_spectrogram_stream(
                 inv_db_scale = 255.0 / db_span
                 with file_path.open("rb") as f:
                     for b_start in range(0, cols, batch_cols):
+                        if cancel_event.is_set():
+                            return
                         b_end = min(cols, b_start + batch_cols)
                         b_len = b_end - b_start
                         max_mags = np.zeros((b_len, bins), dtype=np.float32)
@@ -644,6 +766,8 @@ def prepare_server_spectrogram_stream(
             batch = bytearray()
             with file_path.open("rb") as f:
                 for c in range(cols):
+                    if cancel_event.is_set():
+                        return
                     best_row = None
                     for p in range(passes):
                         t_col = t0 + ((c + (p + 0.5) / passes) / cols) * t_span
@@ -670,7 +794,7 @@ def prepare_server_spectrogram_stream(
                     if len(batch) >= batch_cols * bins:
                         yield bytes(batch)
                         batch.clear()
-            if batch:
+            if batch and not cancel_event.is_set():
                 yield bytes(batch)
 
         return cols, bins, sr, t0, t1, _wav_gen()
@@ -685,7 +809,14 @@ def prepare_server_spectrogram_stream(
         try:
             proc = subprocess.run(cmd, capture_output=True, timeout=25, check=False)
             raw = proc.stdout
-            if not raw or len(raw) < 16:
+            if proc.returncode != 0 or not raw or len(raw) < 16:
+                detail = _sanitize_ffmpeg_stderr_tail(proc.stderr)
+                if not detail and proc.returncode != 0:
+                    detail = f"ffmpeg exited with code {proc.returncode}"
+                if detail:
+                    print(f"[WARN] ffmpeg zoomed spectrogram failed ({file_path.name}): {detail}")
+                    if error_out is not None:
+                        error_out["stderr"] = detail
                 return None
             if np is not None:
                 samples = np.frombuffer(raw, dtype="<f4")
@@ -695,6 +826,11 @@ def prepare_server_spectrogram_stream(
                 samples = struct.unpack(f"<{n_s}f", raw[: n_s * 4])
                 total = n_s
             if total < 64:
+                detail = _sanitize_ffmpeg_stderr_tail(proc.stderr)
+                if detail:
+                    print(f"[WARN] ffmpeg zoomed spectrogram short output ({file_path.name}): {detail}")
+                    if error_out is not None:
+                        error_out["stderr"] = detail
                 return None
 
             def _zoom_gen():
@@ -709,6 +845,8 @@ def prepare_server_spectrogram_stream(
                     max_mags = np.zeros((cols, bins), dtype=np.float32)
 
                     for p in range(passes):
+                        if cancel_event.is_set():
+                            return
                         frames = np.zeros((cols, n), dtype=np.float32)
                         for c in range(cols):
                             center = int(((c + (p + 0.5) / passes) / cols) * total)
@@ -726,18 +864,23 @@ def prepare_server_spectrogram_stream(
                 else:
                     batch = bytearray()
                     for c in range(cols):
+                        if cancel_event.is_set():
+                            return
                         s_start = int((c / cols) * total)
                         s_end = max(s_start + 1, int(((c + 1) / cols) * total))
                         batch.extend(_fft_peak_hold_u8(samples, total, s_start, s_end, fft_size=n))
                         if len(batch) >= 16 * bins:
                             yield bytes(batch)
                             batch.clear()
-                    if batch:
+                    if batch and not cancel_event.is_set():
                         yield bytes(batch)
 
             return cols, bins, analysis_sr, t0, t1, _zoom_gen()
         except Exception as exc:
-            print(f"[WARN] ffmpeg zoomed spectrogram failed: {exc}")
+            detail = _sanitize_ffmpeg_stderr_tail(str(exc))
+            print(f"[WARN] ffmpeg zoomed spectrogram failed ({file_path.name}): {detail}")
+            if error_out is not None and detail:
+                error_out["stderr"] = detail
             return None
 
     # Wide overview (> 45s, e.g. 12-minute initial view or multi-hour 4+ GB FLAC/MP3):
@@ -747,11 +890,29 @@ def prepare_server_spectrogram_stream(
     workers = min(12, max(4, (os.cpu_count() or 4) * 2))
 
     ch_args = _ffmpeg_channel_args(ch_mode)
+    active_procs: set[subprocess.Popen] = set()
+    proc_lock = threading.Lock()
+    error_logged = False
+
+    def _kill_active_overview_procs() -> None:
+        cancel_event.set()
+        with proc_lock:
+            procs = list(active_procs)
+        for p in procs:
+            try:
+                if p.poll() is None:
+                    p.kill()
+            except OSError:
+                pass
 
     def _extract_col(c_idx: int) -> bytes:
+        nonlocal error_logged
+        if cancel_event.is_set():
+            return bytes(bins)
         t_col = t0 + ((c_idx + 0.5) / sample_cols) * t_span
+        proc: subprocess.Popen | None = None
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 [
                     FFMPEG_BIN, "-v", "error",
                     "-threads", "1",
@@ -764,12 +925,63 @@ def prepare_server_spectrogram_stream(
                     "-ar", str(analysis_sr),
                     "-f", "f32le", "pipe:1",
                 ],
-                capture_output=True,
-                timeout=8,
-                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
             )
-            raw = proc.stdout
-            if not raw or len(raw) < 16:
+            with proc_lock:
+                if cancel_event.is_set():
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.communicate(timeout=1.0)
+                    except Exception:
+                        pass
+                    return bytes(bins)
+                active_procs.add(proc)
+
+            deadline = time.monotonic() + 8.0
+            raw = b""
+            stderr_bytes = b""
+            while True:
+                if cancel_event.is_set():
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.communicate(timeout=1.0)
+                    except Exception:
+                        pass
+                    return bytes(bins)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.communicate(timeout=1.0)
+                    except Exception:
+                        pass
+                    return bytes(bins)
+                try:
+                    raw, stderr_bytes = proc.communicate(timeout=min(0.05, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+
+            if proc.returncode != 0 and not cancel_event.is_set():
+                detail = _sanitize_ffmpeg_stderr_tail(stderr_bytes) or f"ffmpeg exited with code {proc.returncode}"
+                with proc_lock:
+                    if error_out is not None and "stderr" not in error_out:
+                        error_out["stderr"] = detail
+                    if not error_logged:
+                        error_logged = True
+                        print(f"[WARN] ffmpeg overview spectrogram slice failed ({file_path.name}): {detail}")
+
+            if cancel_event.is_set() or not raw or len(raw) < 16:
                 return bytes(bins)
             if np is not None:
                 samples = np.frombuffer(raw, dtype="<f4")
@@ -779,21 +991,36 @@ def prepare_server_spectrogram_stream(
                 samples = struct.unpack(f"<{n_s}f", raw[: n_s * 4])
                 total = n_s
             return _fft_peak_hold_u8(samples, total, 0, total, fft_size=n)
-        except Exception:
+        except Exception as exc:
+            detail = _sanitize_ffmpeg_stderr_tail(str(exc))
+            if detail and not cancel_event.is_set():
+                with proc_lock:
+                    if error_out is not None and "stderr" not in error_out:
+                        error_out["stderr"] = detail
+                    if not error_logged:
+                        error_logged = True
+                        print(f"[WARN] ffmpeg overview spectrogram error ({file_path.name}): {detail}")
             return bytes(bins)
+        finally:
+            if proc is not None:
+                with proc_lock:
+                    active_procs.discard(proc)
 
     def _overview_gen():
         batch = bytearray()
         pool = ThreadPoolExecutor(max_workers=workers)
         try:
             for row in pool.map(_extract_col, range(sample_cols)):
+                if cancel_event.is_set():
+                    break
                 batch.extend(row)
                 if len(batch) >= 4 * bins:
                     yield bytes(batch)
                     batch.clear()
-            if batch:
+            if batch and not cancel_event.is_set():
                 yield bytes(batch)
         finally:
+            _kill_active_overview_procs()
             pool.shutdown(wait=False, cancel_futures=True)
 
     return sample_cols, bins, analysis_sr, t0, t1, _overview_gen()
@@ -832,6 +1059,16 @@ BRIDGE_SCRIPT = r"""
     );
   }
 
+  function loadNextTrackImpl() {
+    if (!serverPlaylist.length) return;
+    loadServerTrack(serverIndex + 1, true);
+  }
+
+  function loadPrevTrackImpl() {
+    if (!serverPlaylist.length) return;
+    loadServerTrack(serverIndex - 1, true);
+  }
+
   async function syncServerPlaylist(autoLoadFirst = false) {
     try {
       const resp = await fetch('/api/playlist');
@@ -839,14 +1076,19 @@ BRIDGE_SCRIPT = r"""
       const data = await resp.json();
       if (Array.isArray(data.tracks) && data.tracks.length > 0) {
         serverPlaylist = data.tracks;
+        window.AndroidBridge.loadNextTrack = loadNextTrackImpl;
+        window.AndroidBridge.loadPrevTrack = loadPrevTrackImpl;
         window.PlayerAPI?.setServerPlaylist?.(serverPlaylist);
         if (autoLoadFirst && !window.PlayerAPI?.isUsingLocalPlaylist?.()) {
           await loadServerTrack(0, false);
         }
         return true;
       } else {
-        delete window.AndroidBridge.loadNextTrack;
-        delete window.AndroidBridge.loadPrevTrack;
+        serverPlaylist = [];
+        serverIndex = 0;
+        window.AndroidBridge.loadNextTrack = loadNextTrackImpl;
+        window.AndroidBridge.loadPrevTrack = loadPrevTrackImpl;
+        window.PlayerAPI?.setServerPlaylist?.([]);
         return false;
       }
     } catch (_) {
@@ -864,14 +1106,8 @@ BRIDGE_SCRIPT = r"""
         body: JSON.stringify({ volume: serverVolume })
       }).catch(() => {});
     },
-    loadNextTrack: () => {
-      if (!serverPlaylist.length) return;
-      loadServerTrack(serverIndex + 1, true);
-    },
-    loadPrevTrack: () => {
-      if (!serverPlaylist.length) return;
-      loadServerTrack(serverIndex - 1, true);
-    },
+    loadNextTrack: loadNextTrackImpl,
+    loadPrevTrack: loadPrevTrackImpl,
     loadTrackAt: (idx, autoplay = true) => {
       loadServerTrack(idx, autoplay);
     },
@@ -947,11 +1183,14 @@ class ResonanceHTTPServer(ThreadingMixIn, HTTPServer):
 
     def rescan_playlist(self) -> int:
         if self.audio_dir is None:
-            return len(self.playlist)
+            with self._lock:
+                self.info_cache.clear()
+                return len(self.playlist)
         scanned = scan_audio_directory(self.audio_dir, recursive=self.recursive)
         with self._lock:
             self.playlist = scanned
             self._rebuild_track_map_locked()
+            self.info_cache.clear()
             return len(self.playlist)
 
     def get_playlist_snapshot(self) -> list[tuple[str, Path]]:
@@ -1016,7 +1255,7 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
             "X-Spec-Cols, X-Spec-Bins, X-Spec-SampleRate, X-Spec-DbMin, X-Spec-T0, X-Spec-T1",
         )
 
-    def _send_json(self, payload: dict, status: int = HTTPStatus.OK) -> None:
+    def _send_json(self, payload: dict, status: int = HTTPStatus.OK, head_only: bool = False) -> None:
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self._send_cors_headers()
@@ -1024,10 +1263,63 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
+        if head_only:
+            return
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
+
+    def _handle_playlist(self, head_only: bool = False) -> None:
+        refresh_runtime_dependencies()
+        tracks = []
+        for idx, (tid, fp) in enumerate(self.server.get_playlist_snapshot()):
+            try:
+                sz = fp.stat().st_size
+            except OSError:
+                sz = 0
+            tracks.append({
+                "index": idx,
+                "id": tid,
+                "name": fp.name,
+                "size": sz,
+                "url": f"/api/audio/{tid}",
+                "info_url": f"/api/info/{tid}",
+                "spec_url": f"/api/spectrogram/{tid}",
+                "export_url": f"/api/export/{tid}",
+            })
+        self._send_json(
+            {
+                "tracks": tracks,
+                "ffmpeg": bool(FFMPEG_BIN),
+                "ffprobe": bool(FFPROBE_BIN),
+                "numpy": np is not None,
+            },
+            head_only=head_only,
+        )
+
+    def _handle_info(self, path: str, head_only: bool = False) -> None:
+        file_path = self._parse_track_ref("/api/info/", path)
+        if file_path is None or not file_path.exists():
+            self.send_error(HTTPStatus.NOT_FOUND, "Track not found")
+            return
+        info = self.server.get_audio_info(file_path)
+        self._send_json(
+            {
+                "name": info["name"],
+                "size": info["size"],
+                "duration": info["duration"],
+                "sample_rate": info["sample_rate"],
+                "channels": info["channels"],
+                "has_spectrogram": info["has_spectrogram"],
+            },
+            head_only=head_only,
+        )
+
+    def _handle_volume_get(self, head_only: bool = False) -> None:
+        with self.server._lock:
+            vol = self.server.volume_percent
+        self._send_json({"volume": vol}, head_only=head_only)
 
     def _parse_track_ref(self, prefix: str, path: str) -> Path | None:
         ref = path[len(prefix) :].strip("/")
@@ -1165,6 +1457,15 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             return
+        if path == "/api/playlist":
+            self._handle_playlist(head_only=True)
+            return
+        if path.startswith("/api/info/"):
+            self._handle_info(path, head_only=True)
+            return
+        if path == "/api/volume":
+            self._handle_volume_get(head_only=True)
+            return
         self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
 
     def do_GET(self) -> None:
@@ -1192,40 +1493,12 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
 
         # 2. Mounted directory playlist
         if path == "/api/playlist":
-            tracks = []
-            for idx, (tid, fp) in enumerate(self.server.get_playlist_snapshot()):
-                try:
-                    sz = fp.stat().st_size
-                except OSError:
-                    sz = 0
-                tracks.append({
-                    "index": idx,
-                    "id": tid,
-                    "name": fp.name,
-                    "size": sz,
-                    "url": f"/api/audio/{tid}",
-                    "info_url": f"/api/info/{tid}",
-                    "spec_url": f"/api/spectrogram/{tid}",
-                    "export_url": f"/api/export/{tid}",
-                })
-            self._send_json({"tracks": tracks, "ffmpeg": bool(FFMPEG_BIN)})
+            self._handle_playlist(head_only=False)
             return
 
         # 3. Audio file metadata probe
         if path.startswith("/api/info/"):
-            file_path = self._parse_track_ref("/api/info/", path)
-            if file_path is None or not file_path.exists():
-                self.send_error(HTTPStatus.NOT_FOUND, "Track not found")
-                return
-            info = self.server.get_audio_info(file_path)
-            self._send_json({
-                "name": info["name"],
-                "size": info["size"],
-                "duration": info["duration"],
-                "sample_rate": info["sample_rate"],
-                "channels": info["channels"],
-                "has_spectrogram": info["has_spectrogram"],
-            })
+            self._handle_info(path, head_only=False)
             return
 
         # 4. Audio file HTTP Range streaming
@@ -1286,44 +1559,68 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
                     pass
                 return
 
+            cancel_event = threading.Event()
+            error_out: dict = {}
             prep = prepare_server_spectrogram_stream(
-                file_path, t0, t1, cols, info, fft_size=req_fft, channel_mode=ch_mode
+                file_path,
+                t0,
+                t1,
+                cols,
+                info,
+                fft_size=req_fft,
+                channel_mode=ch_mode,
+                cancel_event=cancel_event,
+                error_out=error_out,
             )
             if prep is None:
-                self.send_error(
-                    HTTPStatus.SERVICE_UNAVAILABLE,
-                    "Server spectrogram requires ffmpeg for compressed formats (FLAC/MP3)",
-                )
+                is_pcm_wav = bool(info.get("wav") and info["wav"].get("is_pcm_wav"))
+                if not FFMPEG_BIN and not is_pcm_wav:
+                    self._send_json(
+                        {"error": "Server spectrogram requires ffmpeg for compressed formats (FLAC/MP3)"},
+                        status=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
+                else:
+                    detail = error_out.get("stderr") or "Unable to decode audio spectrogram"
+                    print(f"[WARN] /api/spectrogram/ failed ({file_path.name}): {detail}")
+                    self._send_json(
+                        {"error": "Server spectrogram ffmpeg decode failed", "detail": detail},
+                        status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    )
                 return
 
             actual_cols, actual_bins, analysis_sr, c_t0, c_t1, chunk_iter = prep
             total_bytes = actual_cols * actual_bins
-            self.send_response(HTTPStatus.OK)
-            self._send_cors_headers()
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(total_bytes))
-            self.send_header("X-Spec-Cols", str(actual_cols))
-            self.send_header("X-Spec-Bins", str(actual_bins))
-            self.send_header("X-Spec-SampleRate", str(analysis_sr))
-            self.send_header("X-Spec-DbMin", str(int(SPEC_DB_MIN)))
-            self.send_header("X-Spec-T0", f"{c_t0:.4f}")
-            self.send_header("X-Spec-T1", f"{c_t1:.4f}")
-            self.send_header("Cache-Control", "public, max-age=300")
-            self.end_headers()
-
             assembled = bytearray()
+            completed_ok = False
             try:
+                self.send_response(HTTPStatus.OK)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(total_bytes))
+                self.send_header("X-Spec-Cols", str(actual_cols))
+                self.send_header("X-Spec-Bins", str(actual_bins))
+                self.send_header("X-Spec-SampleRate", str(analysis_sr))
+                self.send_header("X-Spec-DbMin", str(int(SPEC_DB_MIN)))
+                self.send_header("X-Spec-T0", f"{c_t0:.4f}")
+                self.send_header("X-Spec-T1", f"{c_t1:.4f}")
+                self.send_header("Cache-Control", "public, max-age=300")
+                self.end_headers()
+
                 for chunk in chunk_iter:
                     self.wfile.write(chunk)
                     self.wfile.flush()
                     assembled.extend(chunk)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                completed_ok = not cancel_event.is_set()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                cancel_event.set()
+                self.close_connection = True
                 return
             finally:
+                cancel_event.set()
                 if hasattr(chunk_iter, "close"):
                     chunk_iter.close()
 
-            if len(assembled) == total_bytes:
+            if completed_ok and len(assembled) == total_bytes and not error_out.get("stderr"):
                 self.server.put_cached_spec(
                     cache_key,
                     (bytes(assembled), actual_cols, actual_bins, analysis_sr, c_t0, c_t1),
@@ -1337,7 +1634,10 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
                 self.send_error(HTTPStatus.NOT_FOUND, "Track not found")
                 return
             if not FFMPEG_BIN:
-                self.send_error(HTTPStatus.SERVICE_UNAVAILABLE, "Server export requires ffmpeg")
+                self._send_json(
+                    {"error": "Server export requires ffmpeg"},
+                    status=HTTPStatus.SERVICE_UNAVAILABLE,
+                )
                 return
 
             info = self.server.get_audio_info(file_path)
@@ -1364,72 +1664,126 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
                 vol_pct = max(0.0, min(300.0, raw_vol))
                 eq_gains = [max(-12.0, min(12.0, g)) for g in raw_eq]
             except ValueError:
-                self.send_error(HTTPStatus.BAD_REQUEST, "Invalid export query parameters")
+                self._send_json(
+                    {"error": "Invalid export query parameters"},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
                 return
 
-            filters: list[str] = []
-            if ch_mode == "L":
-                filters.append("pan=stereo|c0=c0|c1=c0")
-            elif ch_mode == "R":
-                filters.append("pan=stereo|c0=c1|c1=c1")
-            elif ch_mode == "L-R":
-                filters.append("pan=stereo|c0=0.7*c0-0.7*c1|c1=0.7*c0-0.7*c1")
+            cmd = _build_accurate_ffmpeg_export_cmd(
+                file_path,
+                t0,
+                t1,
+                f0,
+                f1,
+                ch_mode=ch_mode,
+                speed=speed,
+                vol_pct=vol_pct,
+                eq_gains=eq_gains,
+            )
 
-            if f0 > 20.0:
-                filters.append(f"highpass=f={f0:.1f}")
-                filters.append(f"highpass=f={f0:.1f}")
-            if f1 > f0 + 40.0 and f1 < 23900.0:
-                filters.append(f"lowpass=f={f1:.1f}")
-                filters.append(f"lowpass=f={f1:.1f}")
-
-            eq_freqs = [60, 170, 350, 1000, 2500, 5000, 10000, 16000]
-            for freq, g in zip(eq_freqs, eq_gains):
-                if abs(g) >= 0.25:
-                    filters.append(f"equalizer=f={freq}:t=q:w=1.4:g={g:.2f}")
-
-            if abs(speed - 1.0) >= 0.01:
-                if speed < 0.5:
-                    filters.append("atempo=0.5")
-                    filters.append(f"atempo={speed / 0.5:.4f}")
-                else:
-                    filters.append(f"atempo={speed:.4f}")
-
-            if abs(vol_pct - 100.0) >= 0.5:
-                filters.append(f"volume={vol_pct / 100.0:.4f}")
-                if vol_pct > 100.0:
-                    filters.append("alimiter=limit=0.99")
-
-            cmd = [FFMPEG_BIN, "-v", "error"]
-            if t0 > 0:
-                cmd.extend(["-ss", f"{t0:.4f}"])
-            cmd.extend(["-i", str(file_path), "-t", f"{max(0.05, t1 - t0):.4f}", "-vn"])
-            if filters:
-                cmd.extend(["-af", ",".join(filters)])
-            cmd.extend(["-c:a", "pcm_s16le", "-f", "wav", "pipe:1"])
-
-            proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
-            if proc.returncode != 0 or not proc.stdout:
-                self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR, "Server export failed")
-                return
-
-            stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", file_path.stem).lower()
-            suffix = "bandpass" if (f0 > 20.0 or (f1 > 0 and f1 < 23900.0)) else "filtered"
-            wav_bytes = proc.stdout
-            self.send_response(HTTPStatus.OK)
-            self._send_cors_headers()
-            self.send_header("Content-Type", "audio/wav")
-            self.send_header("Content-Disposition", f'attachment; filename="{stem}_{suffix}.wav"')
-            self.send_header("Content-Length", str(len(wav_bytes)))
-            self.end_headers()
             try:
-                self.wfile.write(wav_bytes)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                pass
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            except OSError as exc:
+                detail = _sanitize_ffmpeg_stderr_tail(str(exc)) or "Failed to launch ffmpeg"
+                print(f"[WARN] /api/export/ spawn failed ({file_path.name}): {detail}")
+                self._send_json(
+                    {"error": "Server export failed", "detail": detail},
+                    status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
+                return
+
+            stderr_buf = bytearray()
+
+            def _drain_stderr() -> None:
+                try:
+                    if proc.stderr is None:
+                        return
+                    while True:
+                        chunk = proc.stderr.read(4096)
+                        if not chunk:
+                            break
+                        stderr_buf.extend(chunk)
+                        if len(stderr_buf) > 4096:
+                            del stderr_buf[:-4096]
+                except Exception:
+                    pass
+                finally:
+                    if proc.stderr is not None:
+                        try:
+                            proc.stderr.close()
+                        except OSError:
+                            pass
+
+            stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            stderr_thread.start()
+
+            try:
+                first_chunk = proc.stdout.read(65536) if proc.stdout is not None else b""
+                if not first_chunk:
+                    rc = proc.wait()
+                    stderr_thread.join(timeout=2.0)
+                    detail = _sanitize_ffmpeg_stderr_tail(bytes(stderr_buf)) or f"ffmpeg exited with code {rc}"
+                    print(f"[WARN] /api/export/ failed ({file_path.name}): {detail}")
+                    self._send_json(
+                        {"error": "Server export failed", "detail": detail},
+                        status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    )
+                    return
+
+                stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", file_path.stem).lower()
+                suffix = "bandpass" if (f0 > 20.0 or (f1 > 0 and f1 < 23900.0)) else "filtered"
+                self.send_response(HTTPStatus.OK)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Disposition", f'attachment; filename="{stem}_{suffix}.wav"')
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+
+                def _write_chunk(data: bytes) -> None:
+                    self.wfile.write(f"{len(data):X}\r\n".encode("ascii") + data + b"\r\n")
+                    self.wfile.flush()
+
+                _write_chunk(first_chunk)
+                while True:
+                    chunk = proc.stdout.read(65536) if proc.stdout is not None else b""
+                    if not chunk:
+                        break
+                    _write_chunk(chunk)
+
+                rc = proc.wait()
+                stderr_thread.join(timeout=2.0)
+                if rc == 0:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                else:
+                    detail = _sanitize_ffmpeg_stderr_tail(bytes(stderr_buf)) or f"ffmpeg exited with code {rc}"
+                    print(f"[WARN] /api/export/ failed mid-stream ({file_path.name}): {detail}")
+                    self.close_connection = True
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                self.close_connection = True
+            finally:
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+                stderr_thread.join(timeout=1.0)
             return
 
         # 7. Volume state getter
         if path == "/api/volume":
-            self._send_json({"volume": self.server.volume_percent})
+            self._handle_volume_get(head_only=False)
             return
 
         self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
@@ -1453,8 +1807,14 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/rescan":
+            refresh_runtime_dependencies()
             count = self.server.rescan_playlist()
-            self._send_json({"count": count})
+            self._send_json({
+                "count": count,
+                "ffmpeg": bool(FFMPEG_BIN),
+                "ffprobe": bool(FFPROBE_BIN),
+                "numpy": np is not None,
+            })
             return
 
         self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
