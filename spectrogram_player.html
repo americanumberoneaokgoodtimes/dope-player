@@ -2085,6 +2085,13 @@
 
       let cachedSpecImg = null;
       let cachedYFreq = null;
+      let cachedYFreqLo = null;
+      let cachedYFreqHi = null;
+      let cachedXLayerIdx = null;
+      let cachedXBase0 = null;
+      let cachedXBase1 = null;
+      let cachedXFrac = null;
+      let cachedXHasC1 = null;
       const gammaLut = new Uint8Array(256);
 
       function rebuildGammaLut() {
@@ -4749,6 +4756,15 @@
         if (!cachedSpecImg || cachedSpecImg.width !== w || cachedSpecImg.height !== h) {
           cachedSpecImg = specCtx.createImageData(w, h);
           cachedYFreq = new Float32Array(h);
+          cachedYFreqLo = new Float32Array(h);
+          cachedYFreqHi = new Float32Array(h);
+        }
+        if (!cachedXLayerIdx || cachedXLayerIdx.length !== w) {
+          cachedXLayerIdx = new Int8Array(w);
+          cachedXBase0 = new Int32Array(w);
+          cachedXBase1 = new Int32Array(w);
+          cachedXFrac = new Float32Array(w);
+          cachedXHasC1 = new Uint8Array(w);
         }
         const data = cachedSpecImg.data;
 
@@ -4761,8 +4777,8 @@
         const logRatio = Math.log(f1 / f0);
         const hDenom = Math.max(1, h - 1);
 
-        const yFreqLo = new Float32Array(h);
-        const yFreqHi = new Float32Array(h);
+        const yFreqLo = cachedYFreqLo;
+        const yFreqHi = cachedYFreqHi;
         for (let y = 0; y < h; y++) {
           const normCenter = 1 - y / hDenom;
           const normBot = Math.max(0, 1 - (y + 0.5) / hDenom);
@@ -4804,10 +4820,11 @@
           };
         });
 
-        const xLayerIdx = new Int8Array(w);
-        const xC0 = new Int32Array(w);
-        const xC1 = new Int32Array(w);
-        const xFrac = new Float32Array(w);
+        const xLayerIdx = cachedXLayerIdx;
+        const xBase0 = cachedXBase0;
+        const xBase1 = cachedXBase1;
+        const xFrac = cachedXFrac;
+        const xHasC1 = cachedXHasC1;
         const showSpeechOverlay = state.starActive;
         const dimBgScale = (showSpeechOverlay && state.speechVoiceOnly) ? 0.22 : 1.0;
 
@@ -4821,10 +4838,12 @@
             if (cf >= -0.5 && cf <= lay.filledCols - 0.5) {
               const c0 = Math.max(0, Math.min(lay.filledCols - 1, Math.floor(cf)));
               const c1 = Math.min(lay.filledCols - 1, c0 + 1);
+              const xf = Math.max(0, Math.min(1, cf - c0));
               xLayerIdx[x] = li;
-              xC0[x] = c0;
-              xC1[x] = c1;
-              xFrac[x] = Math.max(0, Math.min(1, cf - c0));
+              xBase0[x] = c0 * lay.bins;
+              xBase1[x] = c1 * lay.bins;
+              xFrac[x] = xf;
+              xHasC1[x] = (c1 !== c0 && xf > 0.001) ? 1 : 0;
               picked = li;
               break;
             }
@@ -4844,17 +4863,16 @@
             const lm = layerMeta[li];
             const lay = lm.lay;
             const cache = lay.db;
-            const bins = lay.bins;
             const b0 = lm.b0Arr[y];
             const b1 = lm.b1Arr[y];
             const bLo = lm.bLoArr[y];
             const bHi = lm.bHiArr[y];
             const yf = lm.yfArr[y];
             const iyf = 1 - yf;
-            const c0 = xC0[x];
-            const c1 = xC1[x];
+            const base0 = xBase0[x];
+            const base1 = xBase1[x];
             const xf = xFrac[x];
-            const base0 = c0 * bins;
+            const hasC1 = xHasC1[x];
 
             let db0;
             if (bHi > bLo + 1) {
@@ -4869,8 +4887,7 @@
             }
 
             let db = db0;
-            if (c1 !== c0 && xf > 0.001) {
-              const base1 = c1 * bins;
+            if (hasC1) {
               let db1;
               if (bHi > bLo + 1) {
                 let peak1 = cache[base1 + bLo];
@@ -4905,8 +4922,7 @@
                 sm0 = sMask[base0 + b0] * iyf + sMask[base0 + b1] * yf;
               }
               let sm = sm0;
-              if (c1 !== c0 && xf > 0.001) {
-                const base1 = c1 * bins;
+              if (hasC1) {
                 let sm1;
                 if (bHi > bLo + 1) {
                   let sPeak1 = sMask[base1 + bLo];

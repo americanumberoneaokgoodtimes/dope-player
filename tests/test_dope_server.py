@@ -297,6 +297,28 @@ class TestHttpServer(unittest.TestCase):
         )
         self.assertEqual(st_bad, 400)
 
+    def test_wav_spectrogram_numpy_and_fallback_parity(self):
+        if dope.np is None:
+            self.skipTest("numpy not installed")
+        wav_path = next(self.root.glob("*.wav"))
+        info = dope.probe_audio_info(wav_path)
+        prep_np = dope.prepare_server_spectrogram_stream(wav_path, 0.0, 0.5, 32, info, fft_size=1024, channel_mode="L+R")
+        self.assertIsNotNone(prep_np)
+        raw_np = b"".join(prep_np[5])
+
+        orig_np = dope.np
+        try:
+            dope.np = None
+            prep_py = dope.prepare_server_spectrogram_stream(wav_path, 0.0, 0.5, 32, info, fft_size=1024, channel_mode="L+R")
+            self.assertIsNotNone(prep_py)
+            raw_py = b"".join(prep_py[5])
+        finally:
+            dope.np = orig_np
+
+        self.assertEqual(len(raw_np), len(raw_py))
+        max_diff = max(abs(a - b) for a, b in zip(raw_np, raw_py))
+        self.assertLessEqual(max_diff, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,6 +45,11 @@ try:
 except ImportError:
     np = None
 
+try:
+    import deps_installer
+except ImportError:
+    deps_installer = None
+
 # Supported audio extensions
 AUDIO_EXTENSIONS = {
     ".wav", ".ogg", ".flac", ".mp3", ".mp4",
@@ -60,6 +65,21 @@ SPEC_BINS = SPEC_FFT_SIZE >> 1  # Default 1024 frequency bins
 SPEC_DB_MIN = -160.0            # Deep -160dB floor to support high-power contrast/depth control
 FFMPEG_BIN = shutil.which("ffmpeg")
 FFPROBE_BIN = shutil.which("ffprobe")
+
+
+def refresh_runtime_dependencies() -> None:
+    """Refresh ffmpeg/ffprobe paths and optional numpy import after interactive install."""
+    global FFMPEG_BIN, FFPROBE_BIN, np
+    FFMPEG_BIN = shutil.which("ffmpeg")
+    FFPROBE_BIN = shutil.which("ffprobe")
+    if np is None:
+        try:
+            import numpy as _np
+            np = _np
+            with _FFT_TABLE_LOCK:
+                _FFT_TABLES.clear()
+        except ImportError:
+            pass
 
 # Multi-resolution FFT table cache (1024 / 2048 / 4096) with 4-term Blackman-Harris
 # windowing (-92 dB sidelobe rejection) and exact coherent gain normalization.
@@ -581,6 +601,46 @@ def prepare_server_spectrogram_stream(
         passes = 3 if samples_per_col > n * 6 else (2 if samples_per_col > n * 2 else 1)
 
         def _wav_gen():
+            batch_cols = 16
+            if np is not None:
+                win_np = tbl["win_np"]
+                inv_scale = tbl["inv_scale"]
+                db_span = -SPEC_DB_MIN
+                inv_db_scale = 255.0 / db_span
+                with file_path.open("rb") as f:
+                    for b_start in range(0, cols, batch_cols):
+                        b_end = min(cols, b_start + batch_cols)
+                        b_len = b_end - b_start
+                        max_mags = np.zeros((b_len, bins), dtype=np.float32)
+                        for p in range(passes):
+                            frames = np.zeros((b_len, n), dtype=np.float32)
+                            for j in range(b_len):
+                                c = b_start + j
+                                t_col = t0 + ((c + (p + 0.5) / passes) / cols) * t_span
+                                center = int(t_col * sr)
+                                start_frame = max(0, min(max(0, total_frames - n), center - half))
+                                f.seek(data_off + start_frame * bpf)
+                                raw = f.read(n * bpf)
+                                mono = _decode_pcm_bytes_to_mono(
+                                    raw,
+                                    wav["channels"],
+                                    wav["bits_per_sample"],
+                                    wav["audio_format"],
+                                    channel_mode=ch_mode,
+                                    fft_size=n,
+                                )
+                                seg = np.asarray(mono, dtype=np.float32)
+                                if seg.size > 0:
+                                    limit = min(n, seg.size)
+                                    frames[j, :limit] = seg[:limit] - float(seg[:limit].mean())
+                            spec = np.fft.rfft(frames * win_np, axis=1)[:, :bins]
+                            mags = np.abs(spec) * inv_scale
+                            np.maximum(max_mags, mags, out=max_mags)
+                        db = 20.0 * np.log10(max_mags + 1e-8)
+                        q = np.clip(np.rint((db + db_span) * inv_db_scale), 0, 255).astype(np.uint8)
+                        yield q.tobytes()
+                return
+
             batch = bytearray()
             with file_path.open("rb") as f:
                 for c in range(cols):
@@ -607,7 +667,7 @@ def prepare_server_spectrogram_stream(
                                 if row[k] > best_row[k]:
                                     best_row[k] = row[k]
                     batch.extend(best_row)
-                    if len(batch) >= 16 * bins:
+                    if len(batch) >= batch_cols * bins:
                         yield bytes(batch)
                         batch.clear()
             if batch:
@@ -1473,7 +1533,23 @@ def main() -> None:
     parser.add_argument("--port", "-p", type=int, default=8000, help="Port to listen on (default: 8000).")
     parser.add_argument("--https", action="store_true", help="Serve over self-signed HTTPS (for LAN AudioWorklet).")
     parser.add_argument("--no-open", action="store_true", help="Do not auto-open the browser.")
+    parser.add_argument(
+        "--install-deps", action="store_true",
+        help="Automatically download and install missing dependencies (ffmpeg, numpy) without prompting."
+    )
+    parser.add_argument(
+        "--no-deps-prompt", action="store_true",
+        help="Skip interactive prompt for missing optional dependencies."
+    )
     args = parser.parse_args()
+
+    if deps_installer is not None:
+        res = deps_installer.prompt_and_install_dependencies(
+            auto_yes=args.install_deps,
+            skip_prompt=args.no_deps_prompt,
+        )
+        if res.get("installed_any"):
+            refresh_runtime_dependencies()
 
     script_dir = Path(__file__).resolve().parent
     html_path = Path(args.html).resolve() if args.html else (script_dir / "spectrogram_player.html")
