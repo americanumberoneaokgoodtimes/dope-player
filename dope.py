@@ -1191,6 +1191,8 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
                 t1 = float(query.get("t1", [str(dur if dur > 0 else 60.0)])[0])
                 cols = int(query.get("cols", ["240"])[0])
                 req_fft = int(query.get("fft", [str(SPEC_FFT_SIZE)])[0])
+                if not (math.isfinite(t0) and math.isfinite(t1)):
+                    raise ValueError("Non-finite spectrogram bounds")
                 if req_fft not in (1024, 2048, 4096):
                     req_fft = SPEC_FFT_SIZE
                 ch_mode = _normalize_channel_mode(query.get("ch", ["L+R"])[0])
@@ -1281,20 +1283,26 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
             info = self.server.get_audio_info(file_path)
             dur = float(info.get("duration") or 0.0)
             try:
-                t0 = max(0.0, float(query.get("t0", ["0"])[0]))
+                raw_t0 = float(query.get("t0", ["0"])[0])
                 t1_default = dur if dur > 0 else 60.0
-                t1 = float(query.get("t1", [str(t1_default)])[0])
-                if dur > 0:
-                    t1 = min(dur, max(t0 + 0.05, t1))
-                else:
-                    t1 = max(t0 + 0.05, t1)
+                raw_t1 = float(query.get("t1", [str(t1_default)])[0])
                 f0 = float(query.get("f0", ["0"])[0])
                 f1 = float(query.get("f1", ["0"])[0])
-                ch_mode = _normalize_channel_mode(query.get("ch", ["L+R"])[0])
-                speed = max(0.25, min(2.0, float(query.get("speed", ["1.0"])[0])))
-                vol_pct = max(0.0, min(300.0, float(query.get("vol", ["100"])[0])))
+                raw_speed = float(query.get("speed", ["1.0"])[0])
+                raw_vol = float(query.get("vol", ["100"])[0])
                 eq_raw = query.get("eq", [""])[0]
-                eq_gains = [max(-12.0, min(12.0, float(x))) for x in eq_raw.split(",") if x.strip()][:8]
+                raw_eq = [float(x) for x in eq_raw.split(",") if x.strip()][:8]
+                if not all(math.isfinite(v) for v in (raw_t0, raw_t1, f0, f1, raw_speed, raw_vol, *raw_eq)):
+                    raise ValueError("Non-finite export parameter")
+                t0 = max(0.0, raw_t0)
+                if dur > 0:
+                    t1 = min(dur, max(t0 + 0.05, raw_t1))
+                else:
+                    t1 = max(t0 + 0.05, raw_t1)
+                ch_mode = _normalize_channel_mode(query.get("ch", ["L+R"])[0])
+                speed = max(0.25, min(2.0, raw_speed))
+                vol_pct = max(0.0, min(300.0, raw_vol))
+                eq_gains = [max(-12.0, min(12.0, g)) for g in raw_eq]
             except ValueError:
                 self.send_error(HTTPStatus.BAD_REQUEST, "Invalid export query parameters")
                 return
@@ -1371,11 +1379,15 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/volume":
             try:
                 length = int(self.headers.get("Content-Length", "0"))
+                if length < 0 or length > 65536:
+                    raise ValueError("Invalid Content-Length")
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 payload = json.loads(raw.decode("utf-8"))
-                vol = int(payload.get("volume", self.server.volume_percent))
-                self.server.volume_percent = max(0, min(300, vol))
-                self._send_json({"volume": self.server.volume_percent})
+                with self.server._lock:
+                    vol = int(payload.get("volume", self.server.volume_percent))
+                    self.server.volume_percent = max(0, min(300, vol))
+                    updated_vol = self.server.volume_percent
+                self._send_json({"volume": updated_vol})
             except Exception:
                 self.send_error(HTTPStatus.BAD_REQUEST, "Invalid volume payload")
             return

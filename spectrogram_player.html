@@ -1250,9 +1250,10 @@
             </div>
           </div>
 
-          <!-- SLIDER 2 (MIDDLE): DENOISE -->
+          <!-- SLIDER 2 (MIDDLE): DENOISE (Real-time Wind, Rumble & Room Noise Suppression) -->
           <div class="flex-1 min-w-0 flex flex-col items-center h-full">
-            <div id="faderDenoise" class="touch-lock relative flex-1 min-h-0 w-full flex items-center justify-center cursor-ns-resize" title="Real-Time Audio Denoise (Bottom = OFF, Top = 100% Max Suppression; Double-click to turn OFF)">
+            <div id="faderDenoise" class="touch-lock relative flex-1 min-h-0 w-full flex items-center justify-center cursor-ns-resize" title="Vocal-Tract-Preserving Denoise (Preserves human speech, formants &amp; consonants while removing non-vocal noise; Double-click to turn OFF)">
+              <div class="fader-track-plate absolute inset-y-0 w-[92%] flex items-center justify-center">
               <div class="fader-track-plate absolute inset-y-0 w-[92%] flex items-center justify-center">
                 <div class="fader-slot w-1.5 h-[88%] rounded-full"></div>
               </div>
@@ -1624,7 +1625,40 @@
        *     spectral autocorrelation + parabolic F0 refinement, and smooth harmonic comb.
        * ========================================================================= */
       const SpeechHighlightDSP = (() => {
-        function computeSpeechMask(dbMatrix, cols, bins, nyquistHz, params) {
+        function estimateNoiseFloor(dbMatrix, cols, bins, nyquistHz) {
+          if (!dbMatrix || cols < 4 || bins < 8 || nyquistHz <= 250) return null;
+          const hzPerBin = nyquistHz / bins;
+          const bStart = Math.max(2, Math.min(bins - 4, Math.floor(120 / hzPerBin)));
+          const bEnd   = Math.max(bStart + 2, Math.min(bins - 3, Math.ceil(6500 / hzPerBin)));
+          const f250   = Math.max(bStart, Math.min(bEnd - 1, Math.floor(250 / hzPerBin)));
+          const f4000  = Math.max(f250 + 1, Math.min(bEnd, Math.ceil(4000 / hzPerBin)));
+
+          // Exclude silent intros/outros/pauses (< -115 dB mean vocal-band energy) so silence never poisons the noise floor
+          const activeCols = [];
+          const spanBins = Math.max(1, f4000 - f250 + 1);
+          for (let c = 0; c < cols; c++) {
+            const base = c * bins;
+            let sum = 0;
+            for (let k = f250; k <= f4000; k++) sum += dbMatrix[base + k];
+            if (sum / spanBins > -115.0) activeCols.push(c);
+          }
+          if (activeCols.length < 4) return null;
+
+          const out = new Float32Array(bins);
+          out.fill(-160);
+          const colScratch = new Float32Array(activeCols.length);
+          const pctIdx = Math.max(0, Math.min(activeCols.length - 1, Math.floor(activeCols.length * 0.18)));
+          for (let k = bStart; k <= bEnd; k++) {
+            for (let i = 0; i < activeCols.length; i++) {
+              colScratch[i] = dbMatrix[activeCols[i] * bins + k];
+            }
+            colScratch.sort();
+            out[k] = colScratch[pctIdx];
+          }
+          return out;
+        }
+
+        function computeSpeechMask(dbMatrix, cols, bins, nyquistHz, params, refNoiseFloorDb = null) {
           const total = cols * bins;
           const outMask = new Uint8Array(total);
           if (!dbMatrix || cols < 1 || bins < 8 || nyquistHz <= 250) return outMask;
@@ -1635,27 +1669,65 @@
           const noiseSubAmt  = Math.max(0, Math.min(1, params.noiseSubtraction));
 
           const hzPerBin = nyquistHz / bins;
-          const bStart = Math.max(2, Math.floor(120 / hzPerBin));
-          const bEnd   = Math.min(bins - 3, Math.ceil(6500 / hzPerBin));
-          if (bEnd <= bStart + 4) return outMask;
+          const bStart = Math.max(2, Math.min(bins - 4, Math.floor(120 / hzPerBin)));
+          const bEnd   = Math.max(bStart + 2, Math.min(bins - 3, Math.ceil(6500 / hzPerBin)));
+          const f250   = Math.max(bStart, Math.min(bEnd - 1, Math.floor(250 / hzPerBin)));
+          const f4000  = Math.max(f250 + 1, Math.min(bEnd, Math.ceil(4000 / hzPerBin)));
+          const f1000  = Math.max(f250, Math.min(bEnd, Math.floor(1000 / hzPerBin)));
+          const f2600  = Math.max(f1000, Math.min(bEnd, Math.floor(2600 / hzPerBin)));
+          if (bEnd <= bStart + 2 || f4000 <= f250 + 2) return outMask;
 
-          const f250   = Math.max(bStart, Math.floor(250 / hzPerBin));
-          const f4000  = Math.min(bEnd, Math.ceil(4000 / hzPerBin));
-          const f1000  = Math.max(f250 + 1, Math.floor(1000 / hzPerBin));
-          const f2600  = Math.max(f1000 + 1, Math.floor(2600 / hzPerBin));
+          // Filter out digitally silent columns when estimating local stationary noise floor
+          const activeCols = [];
+          const vocalSpan = Math.max(1, f4000 - f250 + 1);
+          for (let c = 0; c < cols; c++) {
+            const base = c * bins;
+            let sum = 0;
+            for (let k = f250; k <= f4000; k++) sum += dbMatrix[base + k];
+            if (sum / vocalSpan > -115.0) activeCols.push(c);
+          }
+          const useActive = activeCols.length >= 3;
+          const sampleCount = useActive ? activeCols.length : cols;
 
-          // 1. Estimate stationary per-bin noise floor (22nd percentile across time frames)
-          const noiseFloorDb = new Float32Array(bins);
-          const colScratch = new Float32Array(cols);
-          const pctIdx = Math.max(0, Math.min(cols - 1, Math.floor(cols * 0.22)));
+          // 1. Estimate local stationary per-bin noise floor and dynamic spread across vocal band
+          const localFloorDb = new Float32Array(bins);
+          const colScratch = new Float32Array(sampleCount);
+          const hasRef = refNoiseFloorDb && refNoiseFloorDb.length === bins;
+          const pctLoIdx = Math.max(0, Math.min(sampleCount - 1, Math.floor(sampleCount * 0.18)));
+          const pctHiIdx = Math.max(0, Math.min(sampleCount - 1, Math.floor(sampleCount * 0.80)));
+          let spreadSum = 0;
+          let spreadCnt = 0;
+
           for (let k = bStart; k <= bEnd; k++) {
-            for (let c = 0; c < cols; c++) {
-              colScratch[c] = dbMatrix[c * bins + k];
+            if (useActive) {
+              for (let i = 0; i < sampleCount; i++) colScratch[i] = dbMatrix[activeCols[i] * bins + k];
+            } else {
+              for (let c = 0; c < cols; c++) colScratch[c] = dbMatrix[c * bins + k];
             }
             colScratch.sort();
-            noiseFloorDb[k] = colScratch[pctIdx];
+            const lf = colScratch[pctLoIdx];
+            localFloorDb[k] = lf;
+            if (k >= f250 && k <= f4000) {
+              spreadSum += Math.max(0, colScratch[pctHiIdx] - lf);
+              spreadCnt++;
+            }
           }
 
+          // Only blend in the full-track reference noise floor when local spread is low (zoomed into continuous speech)
+          // and the reference bin is valid (> -135 dB), preventing silent regions from erasing stationary noise subtraction.
+          const avgSpread = spreadCnt > 0 ? (spreadSum / spreadCnt) : 20;
+          const useRefFloor = hasRef && avgSpread < 16.0;
+          const noiseFloorDb = new Float32Array(bins);
+          for (let k = bStart; k <= bEnd; k++) {
+            const lf = localFloorDb[k];
+            if (useRefFloor && refNoiseFloorDb[k] > -135.0) {
+              noiseFloorDb[k] = Math.min(lf, refNoiseFloorDb[k]);
+            } else {
+              noiseFloorDb[k] = lf;
+            }
+          }
+
+          // Smooth noise floor slightly across adjacent bins to prevent jagged artifacts
           const smoothNoiseDb = new Float32Array(bins);
           for (let k = bStart; k <= bEnd; k++) {
             const km1 = Math.max(bStart, k - 1);
@@ -1663,7 +1735,10 @@
             smoothNoiseDb[k] = 0.25 * noiseFloorDb[km1] + 0.50 * noiseFloorDb[k] + 0.25 * noiseFloorDb[kp1];
           }
 
-          const overSubDb = 3.0 + noiseSubAmt * 22.0;
+          // When zoomed tightly into continuous speech without a valid reference floor, attenuate
+          // oversubtraction so low-variance vocal phrases aren't erased.
+          const zoomAtten = useRefFloor ? 1.0 : Math.max(0.35, Math.min(1.0, avgSpread / 14.0));
+          const overSubDb = (3.0 + noiseSubAmt * 22.0) * zoomAtten;
           const cleanExcess = new Float32Array(bins);
           const prefixSum   = new Float32Array(bins + 1);
           const localSmooth = new Float32Array(bins);
@@ -1870,7 +1945,7 @@
           return outMask;
         }
 
-        return { computeSpeechMask };
+        return { estimateNoiseFloor, computeSpeechMask };
       })();
 
       /* =========================================================================
@@ -1921,6 +1996,7 @@
         serverSpecUrl: null,
         serverExportUrl: null,
         specFetchController: null,
+        trackFetchController: null,
         specFetchTimer: null,
         localWavRenderToken: 0,
 
@@ -2361,6 +2437,10 @@
       let analyserL = null, analyserR = null;
       let meterDataL = null, meterDataR = null;
 
+      // Inline Blob-URL AudioWorkletProcessor: 2048-pt 75%-Overlap Vocal-Tract-Preserving Spectral Denoiser
+      // Separates human talking patterns (glottal F0 harmonic comb, F1/F2/F3/F4 vocal-tract formants,
+      // syllabic modulation, and speech-coupled fricative/plosive consonants) from non-vocal sounds
+      // (sub-vocal rumble/wind, mains hum, appliance whines, room static, and broadband hiss).
       const DENOISE_WORKLET_CODE = `
         class SpectralDenoiserProcessor extends AudioWorkletProcessor {
           static get parameterDescriptors() {
@@ -2375,73 +2455,146 @@
 
           constructor() {
             super();
-            this.N = 512;
-            this.H = 256;
-            this.bins = 257;
+            this.sr = (typeof sampleRate === 'number' && sampleRate > 0) ? sampleRate : 48000;
+            this.N = 2048;            // ~23.4 Hz bin spacing at 48 kHz: resolves male F0 harmonics down to 75 Hz
+            this.H = 512;             // 75% overlap (10.67 ms hop): crisp consonant & plosive tracking
+            this.mask = this.N - 1;
+            this.halfN = this.N >> 1;
+            this.bins = this.halfN + 1;
+            this.hzPerBin = this.sr / this.N;
 
-            this.hann = new Float32Array(this.N);
+            // Periodic Sqrt-Hann analysis & 0.5x synthesis window: exact unity COLA across 4 overlapping hops
+            this.anaWin = new Float32Array(this.N);
+            this.synWin = new Float32Array(this.N);
             this.bitRev = new Uint16Array(this.N);
-            this.cosTbl = new Float32Array(this.N >> 1);
-            this.sinTbl = new Float32Array(this.N >> 1);
+            this.cosTbl = new Float32Array(this.halfN);
+            this.sinTbl = new Float32Array(this.halfN);
 
-            const logN = 9;
+            const logN = 11; // log2(2048)
             for (let i = 0; i < this.N; i++) {
-              this.hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (this.N - 1)));
+              const hann = 0.5 * (1 - Math.cos((2 * Math.PI * i) / this.N));
+              const sw = Math.sqrt(Math.max(0, hann));
+              this.anaWin[i] = sw;
+              this.synWin[i] = 0.5 * sw;
               let rev = 0, x = i;
               for (let b = 0; b < logN; b++) { rev = (rev << 1) | (x & 1); x >>= 1; }
               this.bitRev[i] = rev;
             }
-            for (let i = 0; i < (this.N >> 1); i++) {
+            for (let i = 0; i < this.halfN; i++) {
               const a = (-2 * Math.PI * i) / this.N;
               this.cosTbl[i] = Math.cos(a);
               this.sinTbl[i] = Math.sin(a);
             }
 
-            this.re = new Float32Array(this.N);
-            this.im = new Float32Array(this.N);
-            this.ch = [this._makeChannel(), this._makeChannel()];
-            this.wasBypassed = true;
+            // Precompute exact startup COLA build-up over N - H samples for dip-free & click-free engagement
+            this.rampLen = this.N - this.H;
+            this.rampGain = new Float32Array(this.rampLen);
+            for (let i = 0; i < this.rampLen; i++) {
+              const frames = ((i / this.H) | 0) + 1;
+              let sum = 0;
+              for (let m = 0; m < frames; m++) {
+                const idx = i - m * this.H;
+                sum += this.anaWin[idx] * this.synWin[idx];
+              }
+              this.rampGain[i] = Math.min(1.0, sum);
+            }
+
+            // Vocal-tract acoustic band boundaries (dynamically scaled to current AudioContext sampleRate)
+            const toBin = (hz) => Math.max(1, Math.min(this.bins - 2, Math.round(hz / this.hzPerBin)));
+            this.k75    = toBin(75);     // Sub-vocal ceiling (below adult male glottal F0)
+            this.k250   = Math.max(this.k75 + 1, toBin(250));    // F1 start
+            this.k950   = Math.max(this.k250 + 2, toBin(950));   // F1 / F2 boundary
+            this.k2600  = Math.max(this.k950 + 2, toBin(2600));  // F2 / F3 & fricative onset
+            this.k4200  = Math.max(this.k2600 + 2, toBin(4200)); // Voiced formant ceiling (F1-F4)
+            this.k11000 = Math.max(this.k4200, Math.min(this.bins - 2, Math.round(11000 / this.hzPerBin))); // Fricative/sibilant ceiling
+            this.k12800 = Math.max(this.k11000, Math.min(this.bins - 1, Math.round(12800 / this.hzPerBin))); // Ultrasonic air/hiss taper
+
+            // Human fundamental pitch F0 quefrency search window (75 Hz - 420 Hz)
+            this.qMax = Math.min(this.halfN - 8, Math.max(32, Math.ceil(this.sr / 75)));
+            this.qMin = Math.max(16, Math.min(this.qMax - 8, Math.floor(this.sr / 420)));
+
+            // Smooth Hann taper for the cepstral vocal band [k75..k4200] so band edges don't create false peaks
+            this.cepBandWin = new Float32Array(this.bins);
+            const cepSpan = Math.max(1, this.k4200 - this.k75);
+            for (let k = this.k75; k <= this.k4200; k++) {
+              const p = (k - this.k75) / cepSpan;
+              this.cepBandWin[k] = 0.5 * (1 - Math.cos(2 * Math.PI * p));
+            }
+            this.wideHalf = Math.max(3, Math.round(170 / Math.max(1, this.hzPerBin)));
+
+            // Reusable zero-GC DSP scratch buffers
+            this.chRe = [new Float32Array(this.N), new Float32Array(this.N)];
+            this.chIm = [new Float32Array(this.N), new Float32Array(this.N)];
+            this.cepRe = new Float32Array(this.N);
+            this.cepIm = new Float32Array(this.N);
+            this.midPsd = new Float32Array(this.bins);
+            this.excDb = new Float32Array(this.bins);
+            this.prom = new Float32Array(this.bins);
+            this.pVocal = new Float32Array(this.bins);
+            this.rawGain = new Float32Array(this.bins);
+            this.finalGain = new Float32Array(this.bins);
+
+            // Stereo lockstep OLA ring buffers & speech-protected noise floor trackers
+            this.inRing = [new Float32Array(this.N), new Float32Array(this.N)];
+            this.outRing = [new Float32Array(this.N), new Float32Array(this.N)];
+            this.noisePSD = new Float32Array(this.bins);
+            this.minCur = new Float32Array(this.bins);
+            this.minPrev = new Float32Array(this.bins);
+            this.smoothPsd = new Float32Array(this.bins);
+            this.prevGain = new Float32Array(this.bins);
+            this.prevCleanPsd = new Float32Array(this.bins);
+
+            this._resetState();
+
             this.port.onmessage = (e) => {
               if (e.data && e.data.type === 'reset') {
-                for (const st of this.ch) {
-                  st.inRing.fill(0);
-                  st.outRing.fill(0);
-                  st.inPos = 0;
-                  st.outRead = 0;
-                  st.hopCount = 0;
-                  st.noisePSD.fill(1e-5);
-                  st.prevGain.fill(1.0);
-                }
+                this._resetState();
               }
             };
           }
 
-          _makeChannel() {
-            const noisePSD = new Float32Array(this.bins);
-            noisePSD.fill(1e-5);
-            const prevGain = new Float32Array(this.bins);
-            prevGain.fill(1.0);
-            return {
-              inRing: new Float32Array(this.N),
-              inPos: 0,
-              hopCount: 0,
-              outRing: new Float32Array(this.N),
-              outRead: 0,
-              noisePSD,
-              prevGain
-            };
+          _resetState() {
+            this.inRing[0].fill(0);
+            this.inRing[1].fill(0);
+            this.outRing[0].fill(0);
+            this.outRing[1].fill(0);
+            this.inPos = 0;
+            this.outRead = 0;
+            this.hopCount = this.H - 1;
+            this.bypassHop = 0;
+            this.engageCount = 0;
+
+            this.noisePSD.fill(1e-6);
+            this.minCur.fill(1e-6);
+            this.minPrev.fill(1e-6);
+            this.smoothPsd.fill(1e-6);
+            this.prevGain.fill(1.0);
+            this.prevCleanPsd.fill(0);
+            this.noisePrimed = false;
+            this.minHopCounter = 0;
+
+            // Temporal vocal-tract speech context trackers
+            this.speechHangover = 0;
+            this.voicedSmooth = 0;
+            this.fastVocalE = 0;
+            this.slowVocalE = 0;
+            this.modVar = 0;
+            this.slowFricE = 0;
           }
 
           _fft(re, im, inverse) {
             const n = this.N;
+            const bitRev = this.bitRev;
             for (let i = 0; i < n; i++) {
-              const j = this.bitRev[i];
+              const j = bitRev[i];
               if (j > i) {
                 let t = re[i]; re[i] = re[j]; re[j] = t;
                 t = im[i]; im[i] = im[j]; im[j] = t;
               }
             }
             const sign = inverse ? -1 : 1;
+            const cosTbl = this.cosTbl;
+            const sinTbl = this.sinTbl;
             for (let size = 2; size <= n; size <<= 1) {
               const half = size >> 1;
               const step = n / size;
@@ -2449,8 +2602,8 @@
                 let tbl = 0;
                 for (let j = i; j < i + half; j++) {
                   const k = j + half;
-                  const wr = this.cosTbl[tbl];
-                  const wi = sign * this.sinTbl[tbl];
+                  const wr = cosTbl[tbl];
+                  const wi = sign * sinTbl[tbl];
                   const tr = re[k] * wr - im[k] * wi;
                   const ti = re[k] * wi + im[k] * wr;
                   re[k] = re[j] - tr;
@@ -2467,54 +2620,390 @@
             }
           }
 
-          _processFrame(st, amount) {
+          _analyzeVocalAndUpdateNoise(midPsd) {
+            const bins = this.bins;
+            const noisePSD = this.noisePSD;
+            const smoothPsd = this.smoothPsd;
+            const minCur = this.minCur;
+            const minPrev = this.minPrev;
+            const excDb = this.excDb;
+            const prom = this.prom;
+            const pVocal = this.pVocal;
+
+            // 1. Prime noise floor cleanly on first non-silent frame after reset
+            if (!this.noisePrimed) {
+              let eSum = 0;
+              for (let k = this.k75; k <= this.k4200; k++) eSum += midPsd[k];
+              if (eSum > 1e-10) {
+                for (let k = 0; k < bins; k++) {
+                  const initN = midPsd[k] * 0.45 + 1e-12;
+                  noisePSD[k] = initN;
+                  smoothPsd[k] = midPsd[k] + 1e-12;
+                  minCur[k] = initN;
+                  minPrev[k] = initN;
+                }
+                this.noisePrimed = true;
+              }
+            }
+
+            // 2. Minimum-statistics dual-window tracker (~1.2 s memory, immune to speech inflation)
+            this.minHopCounter++;
+            const swapMin = this.minHopCounter >= 56;
+            if (swapMin) this.minHopCounter = 0;
+
+            for (let k = 0; k < bins; k++) {
+              const p = midPsd[k] + 1e-12;
+              const sm = 0.65 * smoothPsd[k] + 0.35 * p;
+              smoothPsd[k] = sm;
+              if (swapMin) {
+                minPrev[k] = minCur[k];
+                minCur[k] = sm;
+              } else if (sm < minCur[k]) {
+                minCur[k] = sm;
+              }
+              const r = p / (noisePSD[k] + 1e-12);
+              excDb[k] = r > 1.0 ? (10.0 * Math.log10(r)) : 0.0;
+            }
+
+            // 3. Real-Cepstrum Laryngeal Pitch & Voicing Detector (F0 in 75 - 420 Hz)
+            const cepRe = this.cepRe;
+            const cepIm = this.cepIm;
+            cepRe.fill(0);
+            cepIm.fill(0);
+
+            let vocalExcessSum = 0;
+            const vocalBinCount = Math.max(1, this.k4200 - this.k75 + 1);
+            for (let k = this.k75; k <= this.k4200; k++) {
+              const ex = excDb[k];
+              vocalExcessSum += ex;
+              if (ex > 0.6) {
+                const v = (ex * 0.2302585) * this.cepBandWin[k]; // natural log(SNR) tapered
+                cepRe[k] = v;
+                cepRe[this.N - k] = v;
+              }
+            }
+            const vocalSnrDb = vocalExcessSum / vocalBinCount;
+
+            let voicedProb = 0;
+            let f0Bins = 0;
+            if (vocalSnrDb > 1.2) {
+              this._fft(cepRe, cepIm, true);
+              let cSum = 0;
+              let cPeak = -1e9;
+              let bestQ = this.qMin;
+              const qCount = Math.max(1, this.qMax - this.qMin + 1);
+              for (let q = this.qMin; q <= this.qMax; q++) {
+                const v = cepRe[q];
+                cSum += v;
+                if (v > cPeak) {
+                  cPeak = v;
+                  bestQ = q;
+                }
+              }
+              const cMean = cSum / qCount;
+              let cVar = 0;
+              for (let q = this.qMin; q <= this.qMax; q++) {
+                const d = cepRe[q] - cMean;
+                cVar += d * d;
+              }
+              const cStd = Math.sqrt(cVar / qCount) + 1e-6;
+              const cppZ = (cPeak - cMean) / cStd;
+
+              // Pure noise peaks at ~2.4 sigma; single narrowband tones stay ~1.4 sigma; voiced speech peaks 4.0-14+ sigma
+              const rawVoiced = Math.max(0, Math.min(1, (cppZ - 3.15) / 3.4));
+              const snrConf = Math.max(0, Math.min(1, (vocalSnrDb - 1.2) / 5.0));
+              voicedProb = rawVoiced * snrConf;
+              f0Bins = (this.sr / bestQ) / this.hzPerBin;
+            }
+            this.voicedSmooth = 0.55 * this.voicedSmooth + 0.45 * voicedProb;
+
+            // 4. Vocal-Tract Formant Ridge Prominence (F1: 250-950 Hz, F2/F3: 950-4200 Hz)
+            // Preserves whispered, breathy, and soft speech while rejecting spectrally flat noise (wind/hiss/rain)
+            let f1Prom = 0;
+            let f23Prom = 0;
+            const wh = this.wideHalf;
+            for (let k = this.k75; k <= this.k4200; k++) {
+              const km1 = Math.max(this.k75, k - 1);
+              const kp1 = Math.min(this.k4200, k + 1);
+              const narrow = 0.25 * excDb[km1] + 0.50 * excDb[k] + 0.25 * excDb[kp1];
+
+              const w0 = Math.max(this.k75, k - wh);
+              const w1 = Math.min(this.k4200, k + wh);
+              let wSum = 0;
+              for (let j = w0; j <= w1; j++) wSum += excDb[j];
+              const wide = wSum / (w1 - w0 + 1);
+
+              const pr = Math.max(0, narrow - wide * 0.65);
+              prom[k] = pr;
+              if (k >= this.k250 && k < this.k950) {
+                if (pr > f1Prom) f1Prom = pr;
+              } else if (k >= this.k950 && k <= this.k4200) {
+                if (pr > f23Prom) f23Prom = pr;
+              }
+            }
+
+            // Dual-formant coherence (vowels & whispers naturally excite both F1 and F2/F3 cavities simultaneously)
+            const dualFormant = Math.max(0, Math.min(1, (Math.min(f1Prom, f23Prom) - 1.5) / 7.5));
+            const singleFormant = Math.max(0, Math.min(1, (Math.max(f1Prom, f23Prom) - 3.0) / 11.0));
+
+            // 5. Syllabic Envelope Modulation (2-12 Hz talking rhythm vs steady-state machine/fan/hum drones)
+            this.fastVocalE = 0.65 * this.fastVocalE + 0.35 * vocalSnrDb;
+            this.slowVocalE = 0.965 * this.slowVocalE + 0.035 * vocalSnrDb;
+            const envDelta = Math.abs(this.fastVocalE - this.slowVocalE);
+            this.modVar = 0.90 * this.modVar + 0.10 * envDelta;
+            const syllabicMod = Math.max(0, Math.min(1, (this.modVar - 0.35) / 2.2));
+            const onsetBoost = this.fastVocalE > this.slowVocalE + 1.4 ? 1.0 : 0.0;
+            const dynamicScore = Math.max(syllabicMod, onsetBoost);
+
+            const formantProb = Math.min(1, Math.max(
+              dualFormant * (0.45 + 0.55 * dynamicScore),
+              singleFormant * dynamicScore * 0.72
+            ));
+
+            // 6. Speech Context Hangover (~220 ms release to protect natural word tails & adjacent consonants)
+            const frameSpeech = Math.max(voicedProb, this.voicedSmooth * 0.85, formantProb);
+            if (frameSpeech > this.speechHangover) {
+              this.speechHangover = 0.35 * this.speechHangover + 0.65 * frameSpeech;
+            } else {
+              this.speechHangover *= 0.935;
+            }
+
+            // 7. Unvoiced Consonant / Fricative / Plosive Detector (2.6 - 11 kHz)
+            let fricSum = 0;
+            let fricPeak = 0;
+            const fricCnt = Math.max(1, this.k11000 - this.k2600 + 1);
+            for (let k = this.k2600; k <= this.k11000; k++) {
+              const ex = excDb[k];
+              fricSum += ex;
+              if (ex > fricPeak) fricPeak = ex;
+            }
+            const fricMean = fricSum / fricCnt;
+            this.slowFricE = 0.95 * this.slowFricE + 0.05 * fricMean;
+            const fricFlux = Math.max(0, fricMean - this.slowFricE);
+            const fricTransient = Math.max(0, Math.min(1, (fricFlux - 1.2) / 5.5));
+            const fricShaped = Math.max(0, Math.min(1, (fricPeak - fricMean - 2.0) / 8.0));
+            // Protect sibilants/plosives when coupled to active speech hangover OR clearly transient & shaped
+            const fricativeProb = Math.min(1, Math.max(
+              this.speechHangover * Math.max(fricTransient, fricShaped * 0.85) * 1.15,
+              fricTransient * fricShaped * 0.90
+            ));
+
+            // 8. Build Per-Bin Vocal-Tract Protection Mask pVocal[k] in [0..1]
+            pVocal.fill(0);
+
+            // (a) Core Vocal-Tract Band [75 Hz - 4.2 kHz]: harmonic comb + formant ridges + speech hangover
+            const hasHarm = voicedProb > 0.14 && f0Bins >= 2.2;
+            for (let k = this.k75; k <= this.k4200; k++) {
+              const ex = excDb[k];
+              const snrGate = Math.max(0, Math.min(1, (ex - 1.0) / 5.5));
+              if (snrGate <= 0.001) continue;
+
+              let harmW = 0.35;
+              if (hasHarm) {
+                const phase = (k / f0Bins) % 1.0;
+                const dist = Math.min(phase, 1.0 - phase) * 2.0; // 0 on harmonic peak, 1 in inter-harmonic valley
+                harmW = 0.22 + 0.78 * Math.exp(-dist * dist * 3.0);
+              }
+              const formW = Math.min(1.0, prom[k] / 6.5);
+              // Gentle vocal-band emphasis (full weight 85-3800 Hz, smooth shoulder at 75-85 Hz)
+              const shoulder = k < this.k250 ? (0.65 + 0.35 * ((k - this.k75) / Math.max(1, this.k250 - this.k75))) : 1.0;
+
+              const vScore = voicedProb * harmW * (0.42 + 0.58 * snrGate);
+              const fScore = formantProb * (0.28 + 0.72 * formW) * snrGate;
+              const hScore = this.speechHangover * 0.55 * (0.30 + 0.70 * Math.max(harmW, formW)) * snrGate;
+              pVocal[k] = Math.min(1.0, Math.max(vScore, fScore, hScore) * shoulder);
+            }
+
+            // (b) Consonant / Sibilant / Vocal-Air Band [4.2 kHz - 11 kHz]
+            const consSpan = Math.max(1, this.k11000 - this.k4200);
+            for (let k = this.k4200 + 1; k <= this.k11000; k++) {
+              const ex = excDb[k];
+              const snrGate = Math.max(0, Math.min(1, (ex - 1.8) / 7.0));
+              if (snrGate <= 0.001) continue;
+              const taper = 1.0 - 0.35 * ((k - this.k4200) / consSpan);
+              const harmonicAir = this.voicedSmooth * 0.32 * snrGate * taper;
+              pVocal[k] = Math.min(1.0, Math.max(fricativeProb * snrGate * taper, harmonicAir));
+            }
+
+            // (c) Smooth roll-off above 11 kHz to 12.8 kHz; strictly 0 above 12.8 kHz and below 75 Hz
+            const hiSpan = Math.max(1, this.k12800 - this.k11000);
+            for (let k = this.k11000 + 1; k <= this.k12800; k++) {
+              const ex = excDb[k];
+              const snrGate = Math.max(0, Math.min(1, (ex - 2.5) / 8.0));
+              const roll = 1.0 - (k - this.k11000) / hiSpan;
+              pVocal[k] = Math.min(1.0, fricativeProb * 0.65 * snrGate * roll);
+            }
+
+            // 9. Speech-Presence-Protected Noise PSD Estimation
+            // Freezes upward tracking on vocal-tract bins so voices are never absorbed as noise,
+            // while rapidly tracking & eliminating non-vocal sounds (wind, hum, fans, static, hiss).
+            for (let k = 0; k < bins; k++) {
+              const p = midPsd[k] + 1e-12;
+              const pV = pVocal[k];
+              const minFloor = Math.min(minCur[k], minPrev[k]) * 1.48;
+
+              if (p < noisePSD[k]) {
+                noisePSD[k] = 0.78 * noisePSD[k] + 0.22 * p;
+              } else {
+                const nonSpeech = 1.0 - pV;
+                const upRate = 0.00035 + 0.036 * nonSpeech * nonSpeech;
+                noisePSD[k] = (1.0 - upRate) * noisePSD[k] + upRate * p;
+              }
+
+              // Prevent speech bursts from ever leaving noisePSD inflated above the minimum-statistics floor
+              if (pV > 0.40 && noisePSD[k] > minFloor) {
+                noisePSD[k] = 0.94 * noisePSD[k] + 0.06 * minFloor;
+              }
+            }
+          }
+
+          _updatePassiveNoiseFloor(numIn) {
             const N = this.N;
-            const re = this.re;
-            const im = this.im;
-            const hann = this.hann;
+            const mask = this.mask;
+            const anaWin = this.anaWin;
+            const re0 = this.chRe[0];
+            const im0 = this.chIm[0];
+            const r0 = this.inRing[0];
 
-            for (let i = 0; i < N; i++) {
-              re[i] = st.inRing[(st.inPos + i) & (N - 1)] * hann[i];
-              im[i] = 0;
+            if (numIn >= 2) {
+              const r1 = this.inRing[1];
+              for (let i = 0; i < N; i++) {
+                const idx = (this.inPos + i) & mask;
+                re0[i] = 0.5 * (r0[idx] + r1[idx]) * anaWin[i];
+                im0[i] = 0;
+              }
+            } else {
+              for (let i = 0; i < N; i++) {
+                re0[i] = r0[(this.inPos + i) & mask] * anaWin[i];
+                im0[i] = 0;
+              }
             }
-
-            this._fft(re, im, false);
-
-            const alpha = 0.8 + amount * 3.8;
-            const minFloor = Math.max(0.012, 1.0 - amount * 0.985);
-            const wetMix = Math.min(1.0, amount * 4.0);
-            const noisePSD = st.noisePSD;
-            const prevGain = st.prevGain;
-
+            this._fft(re0, im0, false);
+            const midPsd = this.midPsd;
             for (let k = 0; k < this.bins; k++) {
-              const r = re[k], ii = im[k];
-              const psd = r * r + ii * ii + 1e-12;
+              const r = re0[k], ii = im0[k];
+              midPsd[k] = r * r + ii * ii + 1e-12;
+            }
+            this._analyzeVocalAndUpdateNoise(midPsd);
+          }
 
-              if (psd < noisePSD[k]) {
-                noisePSD[k] = 0.80 * noisePSD[k] + 0.20 * psd;
-              } else if (psd < noisePSD[k] * 4.5) {
-                noisePSD[k] = 0.996 * noisePSD[k] + 0.004 * psd;
+          _processStereoFrame(numIn, amount) {
+            const N = this.N;
+            const halfN = this.halfN;
+            const bins = this.bins;
+            const mask = this.mask;
+            const anaWin = this.anaWin;
+            const synWin = this.synWin;
+
+            // 1. Forward windowed FFT on active channel(s)
+            for (let c = 0; c < numIn; c++) {
+              const re = this.chRe[c];
+              const im = this.chIm[c];
+              const ring = this.inRing[c];
+              for (let i = 0; i < N; i++) {
+                re[i] = ring[(this.inPos + i) & mask] * anaWin[i];
+                im[i] = 0;
               }
+              this._fft(re, im, false);
+            }
 
-              const rawGain = Math.max(minFloor, 1.0 - (alpha * noisePSD[k]) / psd);
-              const smoothGain = 0.58 * prevGain[k] + 0.42 * rawGain;
-              prevGain[k] = smoothGain;
-
-              const finalGain = (1.0 - wetMix) + wetMix * smoothGain;
-              re[k] *= finalGain;
-              im[k] *= finalGain;
-              if (k > 0 && k < (N >> 1)) {
-                const mirror = N - k;
-                re[mirror] *= finalGain;
-                im[mirror] *= finalGain;
+            // 2. Shared stereo power spectrum (preserves rock-solid stereo image with zero L/R swishing)
+            const midPsd = this.midPsd;
+            const re0 = this.chRe[0], im0 = this.chIm[0];
+            if (numIn >= 2) {
+              const re1 = this.chRe[1], im1 = this.chIm[1];
+              for (let k = 0; k < bins; k++) {
+                const p0 = re0[k] * re0[k] + im0[k] * im0[k];
+                const p1 = re1[k] * re1[k] + im1[k] * im1[k];
+                midPsd[k] = 0.5 * (p0 + p1) + 1e-12;
+              }
+            } else {
+              for (let k = 0; k < bins; k++) {
+                midPsd[k] = re0[k] * re0[k] + im0[k] * im0[k] + 1e-12;
               }
             }
 
-            this._fft(re, im, true);
+            // 3. Vocal-tract pattern analysis & speech-protected noise floor estimation
+            this._analyzeVocalAndUpdateNoise(midPsd);
 
-            for (let i = 0; i < N; i++) {
-              const idx = (st.outRead + i) & (N - 1);
-              st.outRing[idx] += re[i];
+            // 4. Decision-Directed MMSE / Wiener Gain Rule with Vocal-Tract Protection
+            const noisePSD = this.noisePSD;
+            const pVocal = this.pVocal;
+            const prevCleanPsd = this.prevCleanPsd;
+            const prevGain = this.prevGain;
+            const rawGain = this.rawGain;
+            const finalGain = this.finalGain;
+
+            const wetMix = Math.min(1.0, amount * 4.0);
+            const nonVocalAlpha = 1.20 + amount * 5.0;
+            const vocalAlpha = 0.16 + amount * 0.42;
+            const baseFloor = Math.max(0.004, 1.0 - amount * 0.996);
+
+            for (let k = 0; k < bins; k++) {
+              const p = midPsd[k];
+              const nPsd = noisePSD[k] + 1e-12;
+              const gamma = p / nPsd;
+              const xi = 0.88 * (prevCleanPsd[k] / nPsd) + 0.12 * Math.max(0.0, gamma - 1.0);
+              const pV = pVocal[k];
+
+              const alpha = (1.0 - pV) * nonVocalAlpha + pV * vocalAlpha;
+              const isNonVocalBand = (k < this.k75 || k > this.k12800);
+              const bandFloor = isNonVocalBand ? (baseFloor * 0.30) : baseFloor;
+              const vocalProtectFloor = pV * (0.20 + 0.55 * (1.0 - amount * 0.30)) * (xi / (xi + 0.35));
+              const minFloor = Math.min(1.0, bandFloor + vocalProtectFloor);
+
+              const wiener = xi / (xi + alpha);
+              const vocalLift = pV * (xi / (xi + 0.28));
+              let g = Math.max(minFloor, Math.min(1.0, Math.max(wiener, vocalLift)));
+
+              // Extra cleanup on strictly sub-vocal (< 75 Hz) wind/rumble/hum
+              if (k < this.k75) {
+                g *= (1.0 - amount * 0.88);
+              }
+              rawGain[k] = g;
+            }
+
+            // 5. Frequency smoothing (eliminates non-vocal musical noise while preserving crisp vocal harmonics)
+            //    + Asymmetric temporal smoothing (fast attack on speech onset, smooth decay on noise)
+            for (let k = 0; k < bins; k++) {
+              const km1 = k > 0 ? k - 1 : 0;
+              const kp1 = k < bins - 1 ? k + 1 : bins - 1;
+              let freqSmooth;
+              if (pVocal[k] >= 0.35) {
+                freqSmooth = Math.max(rawGain[k], 0.15 * rawGain[km1] + 0.70 * rawGain[k] + 0.15 * rawGain[kp1]);
+              } else {
+                freqSmooth = 0.25 * rawGain[km1] + 0.50 * rawGain[k] + 0.25 * rawGain[kp1];
+              }
+
+              const pg = prevGain[k];
+              const smoothG = freqSmooth > pg
+                ? (0.30 * pg + 0.70 * freqSmooth)  // Fast attack: zero softening of spoken plosives/vowels
+                : (0.62 * pg + 0.38 * freqSmooth); // Smooth release: zero watery musical chirps
+              prevGain[k] = smoothG;
+              prevCleanPsd[k] = smoothG * smoothG * midPsd[k];
+              finalGain[k] = (1.0 - wetMix) + wetMix * smoothG;
+            }
+
+            // 6. Apply shared phase-locked gain & 75%-overlap Sqrt-Hann synthesis
+            for (let c = 0; c < numIn; c++) {
+              const re = this.chRe[c];
+              const im = this.chIm[c];
+              for (let k = 0; k < bins; k++) {
+                const g = finalGain[k];
+                re[k] *= g;
+                im[k] *= g;
+                if (k > 0 && k < halfN) {
+                  const mirror = N - k;
+                  re[mirror] *= g;
+                  im[mirror] *= g;
+                }
+              }
+              this._fft(re, im, true);
+              const outRing = this.outRing[c];
+              for (let i = 0; i < N; i++) {
+                const idx = (this.outRead + i) & mask;
+                outRing[idx] += re[i] * synWin[i];
+              }
             }
           }
 
@@ -2524,62 +3013,81 @@
             if (!input || !output || input.length === 0) return true;
 
             const amount = parameters.denoise[0];
-            const numCh = Math.min(2, input.length, output.length);
+            const numIn = Math.min(2, input.length);
+            const numOut = Math.min(2, output.length);
             const blockSize = output[0].length;
-            const N = this.N;
+            const mask = this.mask;
             const H = this.H;
 
+            // True zero-coloration dry bypass when Slider 2 is all the way down (OFF)
             if (amount <= 0.001) {
-              if (!this.wasBypassed) {
-                for (let c = 0; c < this.ch.length; c++) {
-                  this.ch[c].outRing.fill(0);
-                  this.ch[c].outRead = 0;
-                  this.ch[c].hopCount = 0;
-                  this.ch[c].prevGain.fill(1.0);
+              const in0 = input[0];
+              const in1 = numIn >= 2 ? input[1] : null;
+              const out0 = output[0];
+              const out1 = numOut >= 2 ? output[1] : null;
+              for (let i = 0; i < blockSize; i++) {
+                const s0 = in0[i];
+                this.inRing[0][this.inPos] = s0;
+                out0[i] = s0;
+                if (in1) {
+                  const s1 = in1[i];
+                  this.inRing[1][this.inPos] = s1;
+                  if (out1) out1[i] = s1;
+                } else if (out1) {
+                  out1[i] = s0;
                 }
-                this.wasBypassed = true;
-              }
-              for (let c = 0; c < numCh; c++) {
-                const inp = input[c];
-                const out = output[c];
-                const st = this.ch[c];
-                for (let i = 0; i < blockSize; i++) {
-                  const s = inp[i];
-                  out[i] = s;
-                  st.inRing[st.inPos] = s;
-                  st.inPos = (st.inPos + 1) & (N - 1);
+                this.inPos = (this.inPos + 1) & mask;
+                this.outRing[0][this.outRead] = 0;
+                this.outRing[1][this.outRead] = 0;
+                this.outRead = (this.outRead + 1) & mask;
+                this.bypassHop++;
+                if (this.bypassHop >= H * 2) {
+                  this.bypassHop = 0;
+                  this._updatePassiveNoiseFloor(numIn);
                 }
               }
+              this.engageCount = 0;
+              this.hopCount = H - 1;
               return true;
             }
-            if (this.wasBypassed) {
-              this.wasBypassed = false;
-              for (let c = 0; c < numCh; c++) {
-                const st = this.ch[c];
-                st.outRing.fill(0);
-                st.outRead = 0;
-                st.hopCount = 0;
-                this._processFrame(st, amount);
+
+            const in0 = input[0];
+            const in1 = numIn >= 2 ? input[1] : null;
+            const out0 = output[0];
+            const out1 = numOut >= 2 ? output[1] : null;
+            const rampLen = this.rampLen;
+            const rampGain = this.rampGain;
+
+            for (let i = 0; i < blockSize; i++) {
+              const dry0 = in0[i];
+              const dry1 = in1 ? in1[i] : dry0;
+              this.inRing[0][this.inPos] = dry0;
+              if (in1) this.inRing[1][this.inPos] = dry1;
+              this.inPos = (this.inPos + 1) & mask;
+              this.hopCount++;
+
+              if (this.hopCount >= H) {
+                this.hopCount = 0;
+                this._processStereoFrame(numIn, amount);
               }
-            }
 
-            for (let c = 0; c < numCh; c++) {
-              const inp = input[c];
-              const out = output[c];
-              const st = this.ch[c];
-              for (let i = 0; i < blockSize; i++) {
-                st.inRing[st.inPos] = inp[i];
-                st.inPos = (st.inPos + 1) & (N - 1);
-                st.hopCount++;
+              const wet0 = this.outRing[0][this.outRead];
+              this.outRing[0][this.outRead] = 0;
+              let wet1 = wet0;
+              if (in1) {
+                wet1 = this.outRing[1][this.outRead];
+                this.outRing[1][this.outRead] = 0;
+              }
+              this.outRead = (this.outRead + 1) & mask;
 
-                if (st.hopCount >= H) {
-                  st.hopCount = 0;
-                  this._processFrame(st, amount);
-                }
-
-                out[i] = st.outRing[st.outRead];
-                st.outRing[st.outRead] = 0;
-                st.outRead = (st.outRead + 1) & (N - 1);
+              if (this.engageCount < rampLen) {
+                const dryMix = 1.0 - rampGain[this.engageCount];
+                this.engageCount++;
+                out0[i] = dry0 * dryMix + wet0;
+                if (out1) out1[i] = dry1 * dryMix + wet1;
+              } else {
+                out0[i] = wet0;
+                if (out1) out1[i] = wet1;
               }
             }
             return true;
@@ -2811,15 +3319,19 @@
         const now = audioCtx.currentTime;
         const d = Math.max(0, Math.min(1, state.denoiseNorm));
 
-        const windCutoff = d <= 0.005 ? 10 : (45 + d * 140);
+        // 1. Sub-Vocal Wind & Rumble Highpass Filter (10Hz bypass at 0%, 30Hz -> 75Hz for 1% -> 100%)
+        //    Strictly capped at 75Hz so deep male vocal-trachea fundamentals (~80Hz+) stay intact
+        const windCutoff = d <= 0.005 ? 10 : (30 + d * 45);
         windHpFilter.frequency.setTargetAtTime(windCutoff, now, 0.02);
 
+        // 2. Real-time 2048-pt Vocal-Tract-Preserving STFT Denoiser Worklet Parameter
         if (denoiseWorkletNode) {
           const p = denoiseWorkletNode.parameters.get('denoise');
           if (p) p.setTargetAtTime(d, now, 0.02);
         }
 
-        const hissGainDb = d <= 0.60 ? 0 : -18 * ((d - 0.60) / 0.40);
+        // 3. Ultrasonic Hiss Shelf (tames non-vocal air/static above 12.5kHz when denoise > 55%, preserving sibilants)
+        const hissGainDb = d <= 0.55 ? 0 : -15 * ((d - 0.55) / 0.45);
         hissShelfFilter.gain.setTargetAtTime(hissGainDb, now, 0.025);
       }
 
@@ -3111,8 +3623,15 @@
         if (state.isPlaying) {
           pausePlayback();
         } else {
-          let startAt = state.selection ? state.selection.t0 : state.currentTime;
-          if (!state.selection && startAt >= state.duration - 0.05) startAt = 0;
+          let startAt = state.currentTime;
+          if (state.selection) {
+            // Preserve paused position when inside the bandpass selection; reset to t0 only if outside
+            if (startAt < state.selection.t0 || startAt >= state.selection.t1 - 0.02) {
+              startAt = state.selection.t0;
+            }
+          } else if (startAt >= state.duration - 0.05) {
+            startAt = 0;
+          }
           startPlayback(startAt);
         }
       }
@@ -3150,6 +3669,14 @@
         }
         if (state.playMode === 'SHF') {
           if (state.playlist.length > 1) {
+            if (!state.usingLocalPlaylist && window.AndroidBridge &&
+                typeof window.AndroidBridge.loadTrackByIndex !== 'function' &&
+                typeof window.AndroidBridge.loadNextTrack === 'function') {
+              try {
+                window.AndroidBridge.loadNextTrack();
+                return;
+              } catch (_) {}
+            }
             const nextIdx = pickRandomTrackIndex();
             loadTrack(nextIdx, true, true);
           } else {
@@ -3157,8 +3684,18 @@
           }
           return;
         }
+        // Mode === 'OFF': auto-advance through directory until the last file finishes, then stop cleanly
         if (state.playlist.length > 1 && state.playlistIndex < state.playlist.length - 1) {
-          loadTrack(state.playlistIndex + 1, true, true);
+          const nextIdx = state.playlistIndex + 1;
+          if (!state.usingLocalPlaylist && window.AndroidBridge &&
+              typeof window.AndroidBridge.loadTrackByIndex !== 'function' &&
+              typeof window.AndroidBridge.loadNextTrack === 'function') {
+            try {
+              window.AndroidBridge.loadNextTrack();
+              return;
+            } catch (_) {}
+          }
+          loadTrack(nextIdx, true, true);
         } else {
           state.isPlaying = false;
           state.currentTime = 0;
@@ -3543,10 +4080,19 @@
           try { state.specFetchController.abort(); } catch (_) {}
           state.specFetchController = null;
         }
+        if (state.trackFetchController) {
+          try { state.trackFetchController.abort(); } catch (_) {}
+          state.trackFetchController = null;
+        }
         clearTimeout(state.specFetchTimer);
         clearTimeout(state.fftDebounceTimer);
         state.localWavRenderToken++;
         state.inMemRenderToken++;
+        if (els.streamAudio && els.streamAudio.hasAttribute('src')) {
+          try { els.streamAudio.pause(); } catch (_) {}
+          els.streamAudio.removeAttribute('src');
+          try { els.streamAudio.load(); } catch (_) {}
+        }
         if (state.streamObjectUrl) {
           URL.revokeObjectURL(state.streamObjectUrl);
           state.streamObjectUrl = null;
@@ -3556,8 +4102,20 @@
         state.serverSpecUrl = null;
       }
 
+      function getOverviewNoiseFloor(bins, fftNyquist) {
+        const ov = state.overviewSpecLayer;
+        if (!ov || !ov.db || ov.filledCols < 8 || ov.bins !== bins) return null;
+        if (Math.abs((ov.fftNyquist || state.fftNyquist) - fftNyquist) > 50) return null;
+        if (ov.noiseFloorComputed !== true) {
+          ov.noiseFloorDb = SpeechHighlightDSP.estimateNoiseFloor(ov.db, ov.filledCols, ov.bins, ov.fftNyquist || fftNyquist);
+          ov.noiseFloorComputed = true;
+        }
+        return ov.noiseFloorDb;
+      }
+
       function computeSpeechMaskForLayer(lay) {
         if (!lay || !lay.db || lay.filledCols < 2) return null;
+        const refNoiseFloor = lay === state.overviewSpecLayer ? null : getOverviewNoiseFloor(lay.bins, lay.fftNyquist || state.fftNyquist);
         const mask = SpeechHighlightDSP.computeSpeechMask(
           lay.db,
           lay.filledCols,
@@ -3568,7 +4126,8 @@
             whisperSensitivity: state.whisperSensitivity,
             peakTightness: state.peakTightness,
             noiseSubtraction: state.noiseSubtraction
-          }
+          },
+          refNoiseFloor
         );
         const expectedLen = lay.cols * lay.bins;
         if (mask.length < expectedLen) {
@@ -3611,7 +4170,8 @@
             whisperSensitivity: state.whisperSensitivity,
             peakTightness: state.peakTightness,
             noiseSubtraction: state.noiseSubtraction
-          }
+          },
+          getOverviewNoiseFloor(bins, state.fftNyquist)
         );
         if (state.speechMaskCache.length < expectedLen) {
           const full = new Uint8Array(expectedLen);
@@ -3630,7 +4190,9 @@
           state.overviewSpecLayer = {
             ...snap,
             db: snap.db.slice(),
-            speechMask: snap.speechMask ? snap.speechMask.slice() : null
+            speechMask: snap.speechMask ? snap.speechMask.slice() : null,
+            noiseFloorDb: null,
+            noiseFloorComputed: false
           };
         }
       }
@@ -3789,6 +4351,7 @@
         };
 
         const BATCH = 8;
+        let lastSpeechMs = 0;
         for (let b = 0; b < targetCols; b += BATCH) {
           if (myToken !== state.localWavRenderToken) return;
           const end = Math.min(targetCols, b + BATCH);
@@ -3820,6 +4383,11 @@
 
           state.specFilledCols = end;
           setSpecLoadProgress(end / targetCols);
+          const nowMs = performance.now();
+          if (!state.starActive || nowMs - lastSpeechMs >= 250) {
+            state.speechDirty = true;
+            lastSpeechMs = nowMs;
+          }
           state.colorDirty = true;
           paintSpectrogramFromCache();
         }
@@ -3828,6 +4396,8 @@
         state.fftDirty = false;
         state.speechDirty = true;
         archiveCurrentSpecLayer();
+        state.colorDirty = true;
+        paintSpectrogramFromCache();
         setSpecLoadProgress(1);
       }
 
@@ -3875,6 +4445,7 @@
             const reader = resp.body.getReader();
             let offset = 0;
             let lastPaint = 0;
+            let lastSpeechMs = 0;
 
             state.specCols = actualCols;
             state.specBins = bins;
@@ -3898,6 +4469,10 @@
               const now = performance.now();
               if (now - lastPaint > 75 || offset >= totalBytes) {
                 lastPaint = now;
+                if (!state.starActive || now - lastSpeechMs >= 250 || offset >= totalBytes) {
+                  state.speechDirty = true;
+                  lastSpeechMs = now;
+                }
                 state.colorDirty = true;
                 paintSpectrogramFromCache();
               }
@@ -4059,6 +4634,7 @@
         setSpecLoadProgress(0.12);
 
         let colCursor = 0;
+        let lastSpeechMs = 0;
         const runSlice = () => {
           if (myToken !== state.inMemRenderToken || state.monoSamples !== samples) return;
           const sliceStart = performance.now();
@@ -4113,6 +4689,11 @@
             if ((colCursor & 15) === 0 && performance.now() - sliceStart > 14 && colCursor < cols) {
               state.specFilledCols = colCursor;
               setSpecLoadProgress(colCursor / cols);
+              const nowMs = performance.now();
+              if (!state.starActive || nowMs - lastSpeechMs >= 250) {
+                state.speechDirty = true;
+                lastSpeechMs = nowMs;
+              }
               state.colorDirty = true;
               paintSpectrogramFromCache();
               requestAnimationFrame(runSlice);
@@ -4416,14 +4997,17 @@
 
         if (state.fftDirty) {
           if (forceImmediate) {
+            state.fftDirty = false;
             clearTimeout(state.fftDebounceTimer);
             computeViewportFFTs(w);
             paintSpectrogramFromCache();
             state.lastFftRenderMs = performance.now();
           } else {
+            // Clear fftDirty immediately so animate() does not starve the 65ms debounce timer every frame
+            state.fftDirty = false;
             clearTimeout(state.fftDebounceTimer);
             state.fftDebounceTimer = setTimeout(() => {
-              if (!state.monoSamples || !state.fftDirty) return;
+              if (!state.monoSamples) return;
               computeViewportFFTs(els.spectrogramCanvas.width);
               paintSpectrogramFromCache();
               state.lastFftRenderMs = performance.now();
@@ -5043,6 +5627,12 @@
       }
 
       function updateSpeedFaderUI(rate = state.playbackSpeed) {
+        // Re-anchor in-memory playback clock using the PREVIOUS playbackSpeed before mutating it
+        if (Math.abs(rate - state.playbackSpeed) > 1e-6 && audioCtx && !state.isStreamMode && state.isPlaying && state.bufferSource) {
+          state.playbackStartOffset = getLiveCurrentTime();
+          state.playbackStartCtxTime = audioCtx.currentTime;
+        }
+        state.playbackSpeed = rate;
         const displayNorm = Math.abs(rate - 1.0) < 0.001 ? 0.5 : state.speedNorm;
         const topPct = 12 + (1 - displayNorm) * 76;
         els.thumbSpeedWrap.style.top = `${topPct.toFixed(1)}%`;
@@ -5174,7 +5764,8 @@
           ref.fill.style.height = `${hPct.toFixed(1)}%`;
           ref.fill.className = 'absolute left-0 right-0 rounded-sm bg-gradient-to-b from-amber-500 to-orange-400 shadow-[0_0_6px_rgba(251,191,36,0.75)]';
         }
-        ref.val.textContent = gain > 0.05 ? `+${gain.toFixed(0)}` : `${Math.round(gain)}`;
+        const fmtGain = Math.abs(gain - Math.round(gain)) > 0.01 ? gain.toFixed(1) : String(Math.round(gain));
+        ref.val.textContent = gain > 0.05 ? `+${fmtGain}` : fmtGain;
         ref.val.className = 'text-[7.5px] font-mono leading-none ' +
           (Math.abs(gain) < 0.2 ? 'text-slate-400' : (gain > 0 ? 'text-cyan-300' : 'text-amber-300'));
       }
@@ -5235,7 +5826,8 @@
         });
 
         els.eqPanel.querySelectorAll('[data-eq-preset]').forEach((btn) => {
-          btn.addEventListener('click', () => {
+          btn.addEventListener('click', (e) => {
+            if (e.detail > 0) btn.blur();
             const name = btn.getAttribute('data-eq-preset');
             const preset = EQ_PRESETS[name];
             if (!preset) return;
@@ -5550,11 +6142,13 @@
           });
         };
 
-        els.btnSpeechQuickToggle.addEventListener('click', () => {
+        els.btnSpeechQuickToggle.addEventListener('click', (e) => {
+          if (e.detail > 0) els.btnSpeechQuickToggle.blur();
           toggleSpeechHighlightOverlay();
         });
 
-        els.btnSpeechVoiceOnly.addEventListener('click', () => {
+        els.btnSpeechVoiceOnly.addEventListener('click', (e) => {
+          if (e.detail > 0) els.btnSpeechVoiceOnly.blur();
           state.speechVoiceOnly = !state.speechVoiceOnly;
           syncSpeechControlUI();
           if (state.starActive) {
@@ -5589,8 +6183,12 @@
           }
         });
 
-        els.btnColormapCycle.addEventListener('click', () => cycleColormap());
-        els.btnToggleGrid.addEventListener('click', () => {
+        els.btnColormapCycle.addEventListener('click', (e) => {
+          if (e.detail > 0) els.btnColormapCycle.blur();
+          cycleColormap();
+        });
+        els.btnToggleGrid.addEventListener('click', (e) => {
+          if (e.detail > 0) els.btnToggleGrid.blur();
           state.showGrid = !state.showGrid;
           els.btnToggleGrid.textContent = state.showGrid ? 'GRID: ON' : 'GRID: OFF';
           els.btnToggleGrid.className = state.showGrid
@@ -5598,7 +6196,8 @@
             : 'px-1.5 py-0.5 rounded text-[7.5px] font-mono font-bold border border-slate-600/60 bg-slate-900/90 text-slate-400 cursor-pointer';
           showToast(state.showGrid ? 'Reference Grid: ON' : 'Reference Grid: OFF');
         });
-        els.btnToggleHud.addEventListener('click', () => {
+        els.btnToggleHud.addEventListener('click', (e) => {
+          if (e.detail > 0) els.btnToggleHud.blur();
           state.showCrosshair = !state.showCrosshair;
           els.btnToggleHud.textContent = state.showCrosshair ? 'HUD: ON' : 'HUD: OFF';
           els.btnToggleHud.className = state.showCrosshair
@@ -5797,6 +6396,10 @@
         }
 
         stopSourceNode();
+        if (state.trackFetchController) {
+          try { state.trackFetchController.abort(); } catch (_) {}
+          state.trackFetchController = null;
+        }
         const myLoadToken = ++state.loadToken;
         try {
           els.badgeLoading.classList.remove('hidden');
@@ -5900,7 +6503,12 @@
       async function loadExternalTrack(source, displayName = 'EXTERNAL_AUDIO.WAV', autoplay = true, dirIndex = null, dirTotal = null, meta = null) {
         state.usingLocalPlaylist = false;
         stopSourceNode();
+        if (state.trackFetchController) {
+          try { state.trackFetchController.abort(); } catch (_) {}
+          state.trackFetchController = null;
+        }
         const myLoadToken = ++state.loadToken;
+        let fetchCtrl = null;
         try {
           els.badgeLoading.classList.remove('hidden');
           setAudioLoadProgress(0.08);
@@ -5942,7 +6550,10 @@
             setAudioLoadProgress(0.40);
             arrayBuf = await source.arrayBuffer();
           } else if (typeof source === 'string') {
-            const resp = await fetch(source);
+            fetchCtrl = new AbortController();
+            state.trackFetchController = fetchCtrl;
+            const resp = await fetch(source, { signal: fetchCtrl.signal });
+            if (myLoadToken !== state.loadToken) return;
             if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
             const total = parseInt(resp.headers.get('Content-Length') || '0', 10);
             if (resp.body && resp.body.getReader && total > 0) {
@@ -5952,7 +6563,10 @@
               while (true) {
                 const { done, value } = await reader.read();
                 if (done) break;
-                if (myLoadToken !== state.loadToken) return;
+                if (myLoadToken !== state.loadToken) {
+                  try { reader.cancel(); } catch (_) {}
+                  return;
+                }
                 chunks.push(value);
                 received += value.length;
                 setAudioLoadProgress(0.10 + 0.65 * Math.min(1, received / total));
@@ -5984,10 +6598,14 @@
             }
           }
         } catch (err) {
+          if (myLoadToken !== state.loadToken || (err && err.name === 'AbortError')) return;
           console.error('loadExternalTrack error:', err);
           setAudioLoadProgress(0);
           showToast(`External load failed: ${displayName}`);
         } finally {
+          if (fetchCtrl && state.trackFetchController === fetchCtrl) {
+            state.trackFetchController = null;
+          }
           if (myLoadToken === state.loadToken) {
             els.badgeLoading.classList.add('hidden');
           }
@@ -6460,7 +7078,10 @@
         }
       });
 
-      els.btnMountFolder.addEventListener('click', mountDirectoryPicker);
+      els.btnMountFolder.addEventListener('click', (e) => {
+        if (e.detail > 0) els.btnMountFolder.blur();
+        mountDirectoryPicker();
+      });
       els.filenameDisplay.addEventListener('click', () => setPlaylistOpen(!state.playlistOpen));
       els.trackIndexBadge.addEventListener('click', () => setPlaylistOpen(!state.playlistOpen));
       els.dirBarControl.addEventListener('click', () => setPlaylistOpen(!state.playlistOpen));
@@ -6476,13 +7097,18 @@
         showToast(ok ? 'Server directory reloaded' : 'No server directory mounted');
       });
 
-      els.badgeQuality.addEventListener('click', cycleSpectrogramQuality);
+      els.badgeQuality.addEventListener('click', (e) => {
+        if (e.detail > 0) els.badgeQuality.blur();
+        cycleSpectrogramQuality();
+      });
       els.badgeChannel.addEventListener('click', cycleChannelMode);
-      els.badgeSelection.addEventListener('click', () => {
+      els.badgeSelection.addEventListener('click', (e) => {
+        if (e.detail > 0) els.badgeSelection.blur();
         clearSelection(true);
         showToast('Bandpass selection cleared');
       });
-      els.badgeZoomReset.addEventListener('click', () => {
+      els.badgeZoomReset.addEventListener('click', (e) => {
+        if (e.detail > 0) els.badgeZoomReset.blur();
         resetZoom();
         showToast('Zoom reset to 1:1');
       });

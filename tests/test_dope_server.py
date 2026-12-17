@@ -247,6 +247,56 @@ class TestHttpServer(unittest.TestCase):
         self.assertEqual(st2, 200)
         self.assertEqual(json.loads(data2)["count"], 1)
 
+    def test_spectrogram_and_export_reject_non_finite_params(self):
+        pl = json.loads(self._req("GET", "/api/playlist")[2])
+        track = pl["tracks"][0]
+
+        for bad_q in ("t0=nan&t1=0.2", "t0=0&t1=inf", "t0=notanumber&t1=0.2"):
+            st, _, _ = self._req("GET", f"{track['spec_url']}?{bad_q}")
+            self.assertEqual(st, 400)
+
+        if dope.FFMPEG_BIN:
+            for bad_exp in ("t0=nan&t1=0.5", "t0=0&t1=inf", "speed=nan", "eq=nan,0"):
+                st_e, _, _ = self._req("GET", f"{track['export_url']}?{bad_exp}")
+                self.assertEqual(st_e, 400)
+
+    def test_spectrogram_cache_hit_and_not_found_routes(self):
+        pl = json.loads(self._req("GET", "/api/playlist")[2])
+        track = pl["tracks"][0]
+        url = f"{track['spec_url']}?t0=0.0000&t1=0.2000&cols=32&fft=1024&ch=R"
+
+        st1, hdrs1, raw1 = self._req("GET", url)
+        st2, hdrs2, raw2 = self._req("GET", url)
+        self.assertEqual(st1, 200)
+        self.assertEqual(st2, 200)
+        self.assertEqual(raw1, raw2)
+        self.assertEqual(hdrs1["x-spec-bins"], "512")
+        self.assertEqual(hdrs2["x-spec-bins"], "512")
+
+        for missing_path in ("/api/audio/nonexistent", "/api/info/nonexistent", "/api/spectrogram/nonexistent"):
+            st_nf, _, _ = self._req("GET", missing_path)
+            self.assertEqual(st_nf, 404)
+        st_hnf, _, _ = self._req("HEAD", "/api/audio/nonexistent")
+        self.assertEqual(st_hnf, 404)
+
+    def test_volume_validation_and_clamping(self):
+        st_hi, _, data_hi = self._req(
+            "POST", "/api/volume", headers={"Content-Type": "application/json"}, body=b'{"volume": 999}'
+        )
+        self.assertEqual(st_hi, 200)
+        self.assertEqual(json.loads(data_hi)["volume"], 300)
+
+        st_lo, _, data_lo = self._req(
+            "POST", "/api/volume", headers={"Content-Type": "application/json"}, body=b'{"volume": -25}'
+        )
+        self.assertEqual(st_lo, 200)
+        self.assertEqual(json.loads(data_lo)["volume"], 0)
+
+        st_bad, _, _ = self._req(
+            "POST", "/api/volume", headers={"Content-Type": "application/json"}, body=b"{not-json"
+        )
+        self.assertEqual(st_bad, 400)
+
 
 if __name__ == "__main__":
     unittest.main()
