@@ -1,0 +1,3 @@
+Inter (c) The Inter Project Authors and Share Tech Mono (c) Carrois Type Design.
+Latin subsets downloaded from Google Fonts. Licensed under the SIL Open Font License 1.1:
+https://openfontlicense.org

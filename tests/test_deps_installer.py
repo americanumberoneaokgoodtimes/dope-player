@@ -24,7 +24,7 @@ class TestDepsInstaller(unittest.TestCase):
              patch("deps_installer.shutil.which", side_effect=lambda x: "/usr/bin/pkg" if x == "pkg" else None):
             cmds = deps_installer.build_install_commands(["ffmpeg", "numpy"])
             self.assertEqual(cmds[0][1], ["pkg", "install", "-y", "ffmpeg"])
-            self.assertEqual(cmds[1][1][-3:], ["pip", "install", "numpy"])
+            self.assertEqual(cmds[1][1], ["pkg", "install", "-y", "python-numpy"])
 
     def test_prompt_skips_when_user_declines(self):
         ran = []
@@ -38,22 +38,19 @@ class TestDepsInstaller(unittest.TestCase):
         self.assertFalse(res["installed_any"])
         self.assertEqual(ran, [])
 
-    def test_prompt_auto_yes_and_pip_break_system_packages_retry(self):
+    def test_auto_yes_never_overrides_system_protection(self):
         calls = []
 
         def fake_runner(cmd, **kw):
             calls.append(cmd)
-            # First pip call fails (PEP 668), retry with --break-system-packages succeeds
-            rc = 1 if "--break-system-packages" not in cmd else 0
-            return subprocess.CompletedProcess(cmd, rc)
+            return subprocess.CompletedProcess(cmd, 1)  # pip refuses (PEP 668)
 
         with patch("deps_installer.check_missing_dependencies", return_value=[{"name": "numpy", "reason": "fast"}]), \
              patch("deps_installer.build_install_commands", return_value=[("Install numpy", [sys.executable, "-m", "pip", "install", "numpy"])]):
             res = deps_installer.prompt_and_install_dependencies(auto_yes=True, runner=fake_runner)
 
-        self.assertTrue(res["installed_any"])
-        self.assertEqual(len(calls), 2)
-        self.assertIn("--break-system-packages", calls[1])
+        self.assertFalse(res["installed_any"])
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

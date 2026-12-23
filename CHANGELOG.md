@@ -17,3 +17,18 @@
 
 - Fixed 5 bugs in `spectrogram_player.html`: resolved `ReferenceError` (`bins` and `c0` out of scope) in `paintSpectrogramFromCache()` formant glow rendering, removed duplicate unclosed `.fader-track-plate` `<div>` in `#faderDenoise`, fixed `handleNaturalTrackEnd()` so `SHF` mode picks a random track on server playlists instead of advancing sequentially, cleared `state.serverExportUrl` in `clearStreamResources()` so local >96 MB streams do not export a previous server track, and handled active `state.selection` looping in `els.streamAudio.onended` when a selection ends at EOF.
 - Improved spectrogram and voice highlighting performance/quality in `spectrogram_player.html` and `dope.py`: replaced O(N log N) `.sort()` percentile calls in `SpeechHighlightDSP` with O(N) `quickselect()`, added sub-harmonic octave-doubling guard for fundamental F0 tracking and 2-column multi-tap temporal coherence smoothing, precomputed `SPEECH_ALPHA_LUT` and cached Y-axis/per-layer bin mappings (`cachedYKey` & `_yMapCache`) in `paintSpectrogramFromCache()` with fast-path halo skipping, and clamped WAV byte reads in `dope.py` (`prepare_server_spectrogram_stream`) to the `data` chunk boundary.
+
+## 2026-12-23 (Ginger Audit remediation, `2026-12-22-GINGER_AUDIT-Claude.md`)
+- Spectrograms (server, in-memory, local WAV) now cover every sample; failed or unplayed regions are hatched NO DATA.
+- A failed load clears the view instead of showing the previous audio under the new name.
+- New EXP ORIG (bit-exact) export; EXP WAV is 24-bit at source rate, excludes monitor volume, trims processor latency; both write a `.json` provenance file with SHA-256.
+- Server exports are complete WAV files with valid headers.
+- Playhead compensates processing latency; the pitch stage is bypassed at 1.00x.
+- Server: same-origin only (CORS removed), `Host` check, access token on network binds, per-connection TLS handshake.
+- AIFF and 64-bit float WAV playback; source sample rate kept and shown; view extends to source Nyquist.
+- Offline: stylesheet and fonts embedded, CDN removed. Multi-file drag and drop and recursive folder mount fixed.
+- No demo audio at startup (DEMO button in the track list). Installer no longer overrides system Python protection without a separate yes.
+- Added `README.md`, `tools/build_assets.py`, browser tests on a real Chromium.
+- Channels 3 and up of multi-channel files can be isolated; L+R is an equal mix of all channels.
+- WAV files past 4 GB without RF64 are now read and played to their full length (server and local); truncated local files are flagged.
+- Spectrogram recompute repaints a few times a second instead of after every work slice (15 s to 5 s or less on the test phone).

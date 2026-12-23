@@ -3,6 +3,8 @@
 Audit baseline for [dope.py](file:///home/kali/home/dope/dope.py) and [spectrogram_player.html](file:///home/kali/home/dope/spectrogram_player.html).  
 Check off items (`- [x]`) as fixes, integrations, and additions are implemented and verified.
 
+> Superseded by [2026-12-22-GINGER_AUDIT-Claude.md](2026-12-22-GINGER_AUDIT-Claude.md). Two items below were checked off but were not complete until 2026-12-23: the offline CSS bundle and not synthesizing the demo track at startup.
+
 ---
 
 ## Phase 1: Critical Bugs & Logic Errors

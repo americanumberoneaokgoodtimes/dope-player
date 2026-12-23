@@ -31,7 +31,11 @@ def _parse_streamed_wav_pcm16(wav_bytes: bytes) -> tuple[dict, bytes]:
         raise AssertionError("Failed to parse streamed WAV header")
     off = info["data_offset"]
     sz = info["data_size"]
-    return info, wav_bytes[off : off + sz]
+    data = wav_bytes[off : off + sz]
+    if info["bits_per_sample"] == 24:
+        # keep the top 16 bits of each 24-bit sample
+        data = b"".join(data[i + 1 : i + 3] for i in range(0, len(data), 3))
+    return info, data
 
 
 def _goertzel_power(samples: list[float], sample_rate: int, target_hz: float) -> float:
@@ -358,7 +362,7 @@ class TestHttpServer(unittest.TestCase):
         max_diff = max(abs(a - b) for a, b in zip(raw_np, raw_py))
         self.assertLessEqual(max_diff, 1)
 
-    def test_export_streaming_chunked_and_client_disconnect_kill(self):
+    def test_export_is_a_complete_wav_with_its_length(self):
         if not dope.FFMPEG_BIN:
             self.skipTest("ffmpeg not installed")
         pl = json.loads(self._req("GET", "/api/playlist")[2])
@@ -372,77 +376,11 @@ class TestHttpServer(unittest.TestCase):
         conn.close()
 
         self.assertEqual(resp.status, 200)
-        self.assertEqual(hdrs.get("transfer-encoding", "").lower(), "chunked")
-        self.assertNotIn("content-length", hdrs)
+        self.assertEqual(int(hdrs["content-length"]), len(wav_bytes))
         self.assertTrue(wav_bytes.startswith(b"RIFF"))
         wav_info, pcm = _parse_streamed_wav_pcm16(wav_bytes)
         self.assertGreater(len(pcm), 0)
         self.assertAlmostEqual(wav_info["duration"], 0.6, delta=0.15)
-
-        # Simulated slow Popen: early client disconnect must immediately kill ffmpeg
-        kill_event = threading.Event()
-        first_chunk_sent = threading.Event()
-
-        class _SlowPipe:
-            def __init__(self):
-                self._calls = 0
-
-            def read(self, n=65536):
-                if kill_event.is_set():
-                    return b""
-                self._calls += 1
-                if self._calls == 1:
-                    first_chunk_sent.set()
-                    return b"RIFF\xff\xff\xff\xffWAVE" + b"\x00" * 4084
-                time.sleep(0.03)
-                if kill_event.is_set() or self._calls > 100:
-                    return b""
-                return b"\x00" * 4096
-
-            def close(self):
-                pass
-
-        class _SlowStderr:
-            def read(self, n=4096):
-                return b""
-
-            def close(self):
-                pass
-
-        class _FakeSlowProc:
-            def __init__(self, *args, **kwargs):
-                self.stdout = _SlowPipe()
-                self.stderr = _SlowStderr()
-                self.returncode = None
-
-            def poll(self):
-                return None if not kill_event.is_set() else -9
-
-            def kill(self):
-                self.returncode = -9
-                kill_event.set()
-
-            def wait(self, timeout=None):
-                kill_event.wait(timeout=timeout or 2.0)
-                return self.returncode if self.returncode is not None else -9
-
-        with patch.object(dope.subprocess, "Popen", side_effect=_FakeSlowProc):
-            sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
-            try:
-                req = f"GET {track['export_url']}?t0=0&t1=1.0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode("ascii")
-                sock.sendall(req)
-                self.assertTrue(first_chunk_sent.wait(timeout=3.0))
-                buf = b""
-                while b"RIFF" not in buf:
-                    part = sock.recv(4096)
-                    if not part:
-                        break
-                    buf += part
-                self.assertIn(b"Transfer-Encoding: chunked", buf)
-            finally:
-                sock.close()
-
-        self.assertTrue(kill_event.wait(timeout=3.0), "Expected proc.kill() on client disconnect")
 
     def test_export_streaming_large_sdcard_file(self):
         if not dope.FFMPEG_BIN:
@@ -482,7 +420,7 @@ class TestHttpServer(unittest.TestCase):
             conn.close()
 
             self.assertEqual(resp.status, 200)
-            self.assertEqual(hdrs.get("transfer-encoding", "").lower(), "chunked")
+            self.assertEqual(int(hdrs["content-length"]), len(wav_bytes))
             wav_info, pcm = _parse_streamed_wav_pcm16(wav_bytes)
             self.assertAlmostEqual(wav_info["duration"], 1.2, delta=0.25)
             self.assertGreater(len(pcm), 0)
@@ -588,87 +526,58 @@ class TestHttpServer(unittest.TestCase):
                 srv.server_close()
 
     def test_overview_ffmpeg_cancellation_and_no_cache_poison(self):
-        spawned = threading.Event()
-        kill_lock = threading.Lock()
-        kill_count = 0
+        kills = []
 
-        class _SlowOverviewProc:
+        class _EndlessProc:
             def __init__(self, *args, **kwargs):
-                self._killed = threading.Event()
                 self.returncode = None
-                spawned.set()
+                self.stdout = self
+
+            def read(self, n):
+                return b"\x00" * n
+
+            def close(self):
+                pass
 
             def poll(self):
-                return -9 if self._killed.is_set() else None
+                return self.returncode
 
             def kill(self):
-                nonlocal kill_count
-                with kill_lock:
-                    kill_count += 1
+                kills.append(1)
                 self.returncode = -9
-                self._killed.set()
 
-            def communicate(self, timeout=None):
-                if self._killed.wait(timeout=timeout or 0.05):
-                    return b"", b""
-                raise subprocess.TimeoutExpired(cmd="ffmpeg", timeout=timeout or 0.05)
+            def wait(self, timeout=None):
+                return self.returncode
 
         ev = threading.Event()
-        info = {"duration": 180.0, "sample_rate": 48000, "channels": 2, "wav": None, "has_spectrogram": True}
+        info = {"duration": 3600.0, "sample_rate": 48000, "channels": 2, "wav": None, "has_spectrogram": True}
         with patch.object(dope, "FFMPEG_BIN", "/usr/bin/ffmpeg"), patch.object(
-            dope.subprocess, "Popen", side_effect=_SlowOverviewProc
+            dope.subprocess, "Popen", side_effect=_EndlessProc
         ):
             prep = dope.prepare_server_spectrogram_stream(
-                Path("/tmp/fake_long.mp3"), 0.0, 120.0, 64, info, cancel_event=ev
+                Path("/tmp/fake_long.mp3"), 0.0, 3600.0, 64, info, cancel_event=ev
             )
-            self.assertIsNotNone(prep)
-            chunk_iter = prep[5]
-            consumer = threading.Thread(target=lambda: list(chunk_iter), daemon=True)
-            consumer.start()
-            self.assertTrue(spawned.wait(timeout=2.0), "Overview Popen never started")
+            chunks = prep[5]
+            next(chunks)
             ev.set()
-            consumer.join(timeout=2.0)
-            self.assertFalse(consumer.is_alive(), "Overview generator did not exit on cancel_event")
-            chunk_iter.close()
-            self.assertGreaterEqual(kill_count, 1)
+            self.assertEqual(list(chunks), [])
+        self.assertEqual(len(kills), 1)
 
-        # Verify HTTP failure on overview does not poison spec_cache
+        # A file the decoder rejects is an error, never a cached blank spectrogram
         with tempfile.TemporaryDirectory() as td:
             fake_mp3 = Path(td) / "bad.mp3"
             fake_mp3.write_bytes(b"not-a-valid-mp3")
             srv = dope.ResonanceHTTPServer(
-                ("127.0.0.1", 0),
-                dope.PlayerRequestHandler,
-                self.html_path,
-                [fake_mp3],
-                audio_dir=Path(td),
+                ("127.0.0.1", 0), dope.PlayerRequestHandler, self.html_path, [fake_mp3], audio_dir=Path(td)
             )
-            port = srv.server_address[1]
-            th = threading.Thread(target=srv.serve_forever, daemon=True)
-            th.start()
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
-                class _FailOverviewProc:
-                    def __init__(self, *args, **kwargs):
-                        self.returncode = 1
-
-                    def poll(self):
-                        return 1
-
-                    def kill(self):
-                        pass
-
-                    def communicate(self, timeout=None):
-                        return b"", b"Invalid data found when processing input"
-
-                with patch.object(dope, "FFMPEG_BIN", "/usr/bin/ffmpeg"), patch.object(
-                    dope.subprocess, "Popen", side_effect=_FailOverviewProc
-                ):
-                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-                    conn.request("GET", "/api/spectrogram/0?t0=0&t1=120&cols=64")
-                    resp = conn.getresponse()
-                    _ = resp.read()
-                    conn.close()
-                    self.assertEqual(resp.status, 200)
+                conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=20)
+                conn.request("GET", "/api/spectrogram/0?t0=0&t1=120&cols=64")
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertGreaterEqual(resp.status, 500)
                 self.assertEqual(len(srv.spec_cache), 0)
             finally:
                 srv.shutdown()
@@ -742,8 +651,8 @@ class TestHttpServer(unittest.TestCase):
 
                 class _FailProc:
                     def __init__(self, *args, **kwargs):
+                        kwargs["stderr"].write(b"/secret/dir/broken.mp3: Decoder failed\n")
                         self.stdout = io.BytesIO(b"")
-                        self.stderr = io.BytesIO(b"\x1b[31m/private/path/broken.mp3: Invalid audio\x1b[0m\n")
                         self.returncode = 1
 
                     def poll(self):
@@ -752,9 +661,16 @@ class TestHttpServer(unittest.TestCase):
                     def wait(self, timeout=None):
                         return 1
 
+                    def kill(self):
+                        pass
+
+                failed_export = subprocess.CompletedProcess(
+                    args=["ffmpeg"], returncode=1, stdout=b"",
+                    stderr=b"\x1b[31m/private/path/broken.mp3: Invalid audio\x1b[0m\n",
+                )
                 log_buf = io.StringIO()
                 with redirect_stdout(log_buf), patch.object(dope, "FFMPEG_BIN", "/usr/bin/ffmpeg"), patch.object(
-                    dope.subprocess, "Popen", side_effect=_FailProc
+                    dope.subprocess, "run", return_value=failed_export
                 ):
                     st_e, body_e = _req_srv("GET", "/api/export/0?t0=0&t1=1")
                 self.assertEqual(st_e, 500)
@@ -764,15 +680,9 @@ class TestHttpServer(unittest.TestCase):
                 self.assertNotIn("/private/path/", payload_e["detail"])
                 self.assertIn("[WARN]", log_buf.getvalue())
 
-                fake_run_res = subprocess.CompletedProcess(
-                    args=["ffmpeg"],
-                    returncode=1,
-                    stdout=b"",
-                    stderr=b"/secret/dir/broken.mp3: Decoder failed\n",
-                )
                 log_buf2 = io.StringIO()
                 with redirect_stdout(log_buf2), patch.object(dope, "FFMPEG_BIN", "/usr/bin/ffmpeg"), patch.object(
-                    dope.subprocess, "run", return_value=fake_run_res
+                    dope.subprocess, "Popen", side_effect=_FailProc
                 ):
                     st_s, body_s = _req_srv("GET", "/api/spectrogram/0?t0=0&t1=5&cols=32")
                 self.assertEqual(st_s, 500)

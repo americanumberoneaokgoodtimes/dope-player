@@ -1,2 +1,5 @@
 2026-12-16: Installed `playwright` via `pip` and downloaded Playwright Chromium (`chrome-headless-shell`) via `playwright install chromium` for E2E browser testing.
 2026-12-16: Queried GitHub API (`api.github.com/user`, `api.github.com/user/repos`) to verify/create `dope-player` repository and pushed `master` to `https://github.com/americanumberoneaokgoodtimes/dope-player.git`.
+2026-12-23: Installed into venv /home/kali/.venvs/dope: playwright 1.66.1, pytest, numpy (PyPI); downloaded Playwright Chromium v1260 and Firefox v1589 browsers.
+2026-12-23: npm tailwindcss@3.4.19 (scratch directory) to compile the embedded stylesheet; downloaded Inter and Share Tech Mono woff2 (SIL OFL) from fonts.gstatic.com into tools/fonts/.
+2026-12-23: Installed websocket-client (PyPI) into /home/kali/.venvs/dope to drive Chrome on the test phone over adb.

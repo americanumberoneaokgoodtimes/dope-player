@@ -65,7 +65,11 @@ def build_install_commands(missing_names: list[str]) -> list[tuple[str, list[str
             commands.append(("Install ffmpeg via Homebrew", ["brew", "install", "ffmpeg"]))
 
     if need_numpy:
-        commands.append(("Install numpy via pip", [sys.executable, "-m", "pip", "install", "numpy"]))
+        # Termux cannot reliably build NumPy from source; its package is prebuilt
+        if "com.termux" in os.environ.get("PREFIX", "") and shutil.which("pkg"):
+            commands.append(("Install numpy via Termux pkg", ["pkg", "install", "-y", "python-numpy"]))
+        else:
+            commands.append(("Install numpy via pip", [sys.executable, "-m", "pip", "install", "numpy"]))
 
     return commands
 
@@ -127,10 +131,17 @@ def prompt_and_install_dependencies(
         try:
             res = runner(cmd, check=False)
             if res.returncode != 0 and cmd[1:4] == ["-m", "pip", "install"]:
-                # Retry with --break-system-packages on PEP 668 managed Python environments
-                retry_cmd = [*cmd, "--break-system-packages"]
-                print(f"[DEPS] Retrying pip with --break-system-packages...")
-                res = runner(retry_cmd, check=False)
+                # A PEP 668 managed Python: overriding it can damage system tools, so ask separately
+                print("[DEPS] pip refused. A virtual environment is the safe choice:")
+                print("[DEPS]   python3 -m venv .venv && .venv/bin/pip install numpy")
+                try:
+                    override = "" if auto_yes else input_fn(
+                        "[DEPS] Or install into the system Python with --break-system-packages? [y/N]: "
+                    ).strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    override = ""
+                if override in ("y", "yes"):
+                    res = runner([*cmd, "--break-system-packages"], check=False)
             if res.returncode == 0:
                 installed_any = True
             else:

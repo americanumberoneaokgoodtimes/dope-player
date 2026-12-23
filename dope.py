@@ -18,16 +18,17 @@ from __future__ import annotations
 import argparse
 import atexit
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import ipaddress
 import json
 import math
 import mimetypes
-import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 from socketserver import ThreadingMixIn
@@ -37,7 +38,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import urllib.parse
 import webbrowser
 
@@ -216,6 +216,8 @@ def parse_wav_header(file_path: Path) -> dict | None:
             bits_per_sample = 16
             data_offset = -1
             data_size = 0
+            declared_size = 0
+            wrapped = False
             ds64_data_size = 0
             seen_fmt = False
             chunks_visited = 0
@@ -257,6 +259,12 @@ def parse_wav_header(file_path: Path) -> dict | None:
                         if (chunk_sz == 0xFFFFFFFF and ds64_data_size > 0)
                         else chunk_sz
                     )
+                    declared_size = data_size
+                    # A recorder that passes 4 GB without RF64 stores the size modulo 2^32
+                    actual = file_size - data_offset
+                    if riff_hdr[0:4] == b"RIFF" and actual > 0xFFFFFFFF and (actual - data_size) % (1 << 32) == 0:
+                        wrapped = True
+                        data_size = declared_size = actual
                     if data_size <= 0 or data_offset + data_size > file_size:
                         data_size = max(0, file_size - data_offset)
                     if seen_fmt:
@@ -278,7 +286,20 @@ def parse_wav_header(file_path: Path) -> dict | None:
             or (audio_format == 3 and bits_per_sample in (32, 64))
         )
         total_frames = data_size // bytes_per_frame
+        warnings = []
+        if declared_size > data_size:
+            warnings.append(
+                f"truncated: header declares {declared_size} audio bytes, file holds {data_size}"
+            )
+        if wrapped:
+            warnings.append("over 4 GB without RF64: size field wrapped, read to the end of the file")
+        elif riff_hdr[0:4] == b"RIFF" and file_size > 0xFFFFFFFF:
+            warnings.append(
+                "over 4 GB without RF64: size fields may have wrapped, so only part may be shown"
+            )
         return {
+            "wrapped": wrapped,
+            "warnings": warnings,
             "is_pcm_wav": is_pcm,
             "audio_format": audio_format,
             "channels": channels,
@@ -359,7 +380,13 @@ def probe_audio_info(file_path: Path) -> dict:
 
 def _normalize_channel_mode(ch_mode: str | None) -> str:
     m = (ch_mode or "L+R").upper().strip()
-    return m if m in ("L+R", "L", "R", "L-R") else "L+R"
+    return m if m in ("L+R", "L", "R", "L-R") or _channel_number(m) else "L+R"
+
+
+def _channel_number(mode: str) -> int:
+    """3 for "CH3" (isolate the third channel), 0 for the other modes."""
+    match = re.fullmatch(r"CH([3-9]|[1-5][0-9]|6[0-4])", mode)
+    return int(match.group(1)) if match else 0
 
 
 def _ffmpeg_channel_args(channel_mode: str) -> list[str]:
@@ -369,6 +396,9 @@ def _ffmpeg_channel_args(channel_mode: str) -> list[str]:
         return ["-af", "pan=mono|c0=c1", "-ac", "1"]
     if channel_mode == "L-R":
         return ["-af", "pan=mono|c0=0.7*c0-0.7*c1", "-ac", "1"]
+    number = _channel_number(channel_mode)
+    if number:
+        return ["-af", f"pan=mono|c0=c{number - 1}", "-ac", "1"]
     return ["-ac", "1"]
 
 
@@ -420,6 +450,8 @@ def _decode_pcm_bytes_to_mono(
                 return arr[:, 0]
             if ch_mode == "R":
                 return arr[:, 1]
+            if _channel_number(ch_mode):
+                return arr[:, _channel_number(ch_mode) - 1]
             if ch_mode == "L-R":
                 return (arr[:, 0] - arr[:, 1]) * 0.7
             return arr.mean(axis=1)
@@ -454,6 +486,8 @@ def _decode_pcm_bytes_to_mono(
             out[i] = _read_sample(f_off)
         elif ch_mode == "R":
             out[i] = _read_sample(f_off + bps)
+        elif _channel_number(ch_mode):
+            out[i] = _read_sample(f_off + (_channel_number(ch_mode) - 1) * bps)
         elif ch_mode == "L-R":
             out[i] = (_read_sample(f_off) - _read_sample(f_off + bps)) * 0.7
         else:
@@ -520,45 +554,6 @@ def _fft_db_u8_single(frame_floats, fft_size: int = SPEC_FFT_SIZE) -> bytes:
     return bytes(out)
 
 
-def _fft_peak_hold_u8(
-    samples, total_len: int, start_idx: int, end_idx: int, fft_size: int = SPEC_FFT_SIZE
-) -> bytes:
-    """Compute peak-hold Blackman-Harris FFT across 1-3 frames inside [start_idx, end_idx]."""
-    tbl = _get_fft_tables(fft_size)
-    n = tbl["size"]
-    bins = tbl["bins"]
-    span = max(1, end_idx - start_idx)
-    passes = 3 if span > n * 6 else (2 if span > n * 2 else 1)
-    half = n >> 1
-
-    if np is not None:
-        frames = np.zeros((passes, n), dtype=np.float32)
-        for p in range(passes):
-            center = start_idx + int(((p + 0.5) / passes) * span)
-            s0 = max(0, min(max(0, total_len - n), center - half))
-            seg = samples[s0 : s0 + n]
-            frames[p, : len(seg)] = seg
-        frames -= frames.mean(axis=1, keepdims=True)
-        spec = np.fft.rfft(frames * tbl["win_np"], axis=1)[:, :bins]
-        mags = np.max(np.abs(spec), axis=0) * tbl["inv_scale"]
-        db = 20.0 * np.log10(mags + 1e-8)
-        db_span = -SPEC_DB_MIN
-        q = np.clip(np.rint((db + db_span) * (255.0 / db_span)), 0, 255).astype(np.uint8)
-        return q.tobytes()
-
-    best = None
-    for p in range(passes):
-        center = start_idx + int(((p + 0.5) / passes) * span)
-        s0 = max(0, min(max(0, total_len - n), center - half))
-        row = _fft_db_u8_single(samples[s0 : s0 + n], fft_size=n)
-        if best is None:
-            best = bytearray(row)
-        else:
-            for k in range(bins):
-                if row[k] > best[k]:
-                    best[k] = row[k]
-    return bytes(best)
-
 
 def _build_accurate_ffmpeg_seek_cmd(
     file_path: Path, t0: float, dur: float, analysis_sr: int, channel_mode: str = "L+R"
@@ -606,6 +601,8 @@ def _build_accurate_ffmpeg_export_cmd(
     speed: float = 1.0,
     vol_pct: float = 100.0,
     eq_gains: list[float] | None = None,
+    out_path: str = "pipe:1",
+    src_sr: int = 48000,
 ) -> list[str]:
     """
     Build sample-accurate FFmpeg export command with two-stage coarse-plus-fine seeking:
@@ -631,11 +628,14 @@ def _build_accurate_ffmpeg_export_cmd(
         filters.append("pan=stereo|c0=c1|c1=c1")
     elif ch_mode == "L-R":
         filters.append("pan=stereo|c0=0.7*c0-0.7*c1|c1=0.7*c0-0.7*c1")
+    elif _channel_number(ch_mode):
+        source = f"c{_channel_number(ch_mode) - 1}"
+        filters.append(f"pan=stereo|c0={source}|c1={source}")
 
     if f0 > 20.0:
         for _ in range(4):
             filters.append(f"highpass=f={f0:.1f}")
-    if f1 > f0 + 40.0 and f1 < 23900.0:
+    if f1 > f0 + 40.0 and f1 < src_sr / 2.0 - 100.0:
         for _ in range(4):
             filters.append(f"lowpass=f={f1:.1f}")
 
@@ -663,16 +663,188 @@ def _build_accurate_ffmpeg_export_cmd(
     cmd = [FFMPEG_BIN, "-v", "error"]
     if coarse is not None:
         cmd.extend(["-ss", f"{coarse:.4f}"])
-    cmd.extend(["-i", str(file_path), "-vn", "-map_metadata", "-1"])
+    cmd.extend(["-i", str(file_path), "-vn", "-map_metadata", "0"])
     if filters:
         cmd.extend(["-af", ",".join(filters)])
     cmd.extend([
         "-t", f"{(export_dur / speed) + 0.1:.4f}",
-        "-c:a", "pcm_s16le",
+        "-c:a", "pcm_s24le",
         "-f", "wav",
-        "pipe:1",
     ])
+    if out_path != "pipe:1":
+        cmd.extend(["-y", "-rf64", "auto"])
+    cmd.append(out_path)
     return cmd
+
+
+
+# =============================================================================
+# 2B. FULL-COVERAGE VIEWPORT SPECTROGRAM
+#
+# Every column takes the per-bin maximum over overlapping frames that cover all
+# of its samples, so a short event is visible at every zoom level. A column that
+# cannot be computed is never sent: the response ends early and the player marks
+# the remainder NO DATA instead of drawing it as silence.
+# =============================================================================
+
+SPEC_MAX_ANALYSIS_SR = 384000
+SPEC_STALL_TIMEOUT = 60.0
+# Without NumPy a full pass over long audio takes hours, so only short views are complete.
+SPEC_PURE_PYTHON_FRAME_LIMIT = 4000
+
+
+def _effective_channel_mode(ch_mode: str, channels: int) -> str:
+    """A mono file has no right channel; R means its only channel."""
+    mode = _normalize_channel_mode(ch_mode)
+    if _channel_number(mode) > channels:
+        raise ValueError(f"This file has {channels} channel(s)")
+    if channels == 1 and mode == "R":
+        return "L+R"
+    return mode
+
+
+class _WavSampleSource:
+    """Random access to mono-routed samples of a PCM/float WAV file."""
+
+    def __init__(self, file_path: Path, wav: dict, channel_mode: str, offset_frames: int):
+        self.f = file_path.open("rb")
+        self.wav = wav
+        self.channel_mode = channel_mode
+        self.offset = offset_frames
+        self.total = wav["data_size"] // wav["bytes_per_frame"]
+        self.failed = ""
+
+    def get(self, a: int, b: int):
+        wav = self.wav
+        start = max(0, min(self.total, self.offset + a))
+        stop = max(start, min(self.total, self.offset + b))
+        if stop <= start:
+            return []
+        bpf = wav["bytes_per_frame"]
+        self.f.seek(wav["data_offset"] + start * bpf)
+        raw = self.f.read((stop - start) * bpf)
+        if len(raw) < (stop - start) * bpf:
+            self.failed = "file ended early while reading"
+        if len(raw) < bpf:
+            return []
+        return _decode_pcm_bytes_to_mono(
+            raw,
+            wav["channels"],
+            wav["bits_per_sample"],
+            wav["audio_format"],
+            channel_mode=self.channel_mode,
+        )
+
+    def close(self) -> None:
+        self.f.close()
+
+
+class _FfmpegSampleSource:
+    """Forward-only access to samples decoded by one sequential FFmpeg process."""
+
+    def __init__(self, cmd: list[str]):
+        self.errors = tempfile.TemporaryFile()
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=self.errors)
+        self.buf = bytearray()
+        self.buf_start = 0
+        self.eof = False
+        self.failed = ""
+
+    def _read_to(self, b: int) -> None:
+        while not self.eof and self.buf_start + len(self.buf) // 4 < b:
+            watchdog = threading.Timer(SPEC_STALL_TIMEOUT, self.proc.kill)
+            watchdog.start()
+            try:
+                chunk = self.proc.stdout.read(65536)
+            finally:
+                watchdog.cancel()
+            if chunk:
+                self.buf.extend(chunk)
+                continue
+            self.eof = True
+            returncode = self.proc.wait()
+            self.errors.seek(0)
+            detail = _sanitize_ffmpeg_stderr_tail(self.errors.read())
+            if returncode != 0 or detail:
+                self.failed = detail or f"ffmpeg exited with code {returncode}"
+
+    def get(self, a: int, b: int):
+        drop = min(max(0, a - self.buf_start), len(self.buf) // 4)
+        if drop:
+            del self.buf[: drop * 4]
+            self.buf_start += drop
+        self._read_to(b)
+        lo = max(0, a - self.buf_start) * 4
+        hi = max(0, min(len(self.buf) // 4, b - self.buf_start)) * 4
+        raw = bytes(self.buf[lo:hi])
+        if np is not None:
+            return np.frombuffer(raw, dtype="<f4")
+        return struct.unpack(f"<{len(raw) // 4}f", raw)
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+        if self.proc.stdout is not None:
+            self.proc.stdout.close()
+        self.proc.wait()
+        self.errors.close()
+
+
+def _frame_magnitudes(segment, tbl: dict):
+    """Per-bin peak magnitude over frames (hop n/2) covering the whole segment."""
+    n, bins = tbl["size"], tbl["bins"]
+    seg = np.asarray(segment, dtype=np.float32)
+    if seg.size < n:
+        seg = np.pad(seg, (0, n - seg.size))
+    starts = list(range(0, seg.size - n + 1, n >> 1))
+    if starts[-1] != seg.size - n:
+        starts.append(seg.size - n)
+    peak = np.zeros(bins, dtype=np.float32)
+    for i in range(0, len(starts), 256):
+        frames = np.stack([seg[s : s + n] for s in starts[i : i + 256]])
+        frames = frames - frames.mean(axis=1, keepdims=True)
+        spec = np.fft.rfft(frames * tbl["win_np"], axis=1)[:, :bins]
+        np.maximum(peak, np.abs(spec).max(axis=0) * tbl["inv_scale"], out=peak)
+    return peak
+
+
+def _column_u8(source, start: int, stop: int, tbl: dict, full: bool, cancel_event) -> bytes | None:
+    """Quantized spectrum for samples [start, stop). None when nothing could be read."""
+    n, bins = tbl["size"], tbl["bins"]
+    block = n * 128
+    if np is not None:
+        peak = np.zeros(bins, dtype=np.float32)
+        got = 0
+        pos = start
+        while pos < stop and not cancel_event.is_set():
+            seg = source.get(pos, min(stop, pos + block + (n >> 1)))
+            if len(seg) == 0:
+                break
+            got += len(seg)
+            np.maximum(peak, _frame_magnitudes(seg, tbl), out=peak)
+            pos += block
+        if got == 0:
+            return None
+        db_span = -SPEC_DB_MIN
+        db = 20.0 * np.log10(peak + 1e-8)
+        return np.clip(np.rint((db + db_span) * (255.0 / db_span)), 0, 255).astype(np.uint8).tobytes()
+
+    if full:
+        firsts = list(range(start, max(start + 1, stop - n + 1), n >> 1))
+        if firsts[-1] < stop - n:
+            firsts.append(stop - n)
+    else:
+        firsts = [start + int((p + 0.5) / 3 * max(0, stop - start - n)) for p in range(3)]
+    best = None
+    for first in firsts:
+        if cancel_event.is_set():
+            break
+        seg = source.get(first, first + n)
+        if len(seg) == 0:
+            break
+        row = _fft_db_u8_single(seg, fft_size=n)
+        best = bytearray(row) if best is None else bytearray(map(max, best, row))
+    return None if best is None else bytes(best)
 
 
 def prepare_server_spectrogram_stream(
@@ -685,22 +857,24 @@ def prepare_server_spectrogram_stream(
     channel_mode: str = "L+R",
     cancel_event: threading.Event | None = None,
     error_out: dict | None = None,
+    meta: dict | None = None,
 ):
     """
-    Prepare a sample-accurate viewport spectrogram stream for arbitrarily large (4+ GB) files.
-    Returns (actual_cols, bins, analysis_sr, t0, t1, chunk_iterator) or None.
+    Prepare a viewport spectrogram stream for arbitrarily large files.
+    Returns (cols, bins, analysis_sr, t0, t1, chunk_iterator) or None.
+    meta["coverage"] is "full", or "sampled" when NumPy is missing on a long view.
     """
     if cancel_event is None:
         cancel_event = threading.Event()
+    if error_out is None:
+        error_out = {}
 
     tbl = _get_fft_tables(fft_size)
-    n = tbl["size"]
-    bins = tbl["bins"]
+    n, bins = tbl["size"], tbl["bins"]
     cols = max(32, min(420, int(cols)))
-    ch_mode = _normalize_channel_mode(channel_mode)
     dur = float(info.get("duration") or 0.0)
     sr = int(info.get("sample_rate") or 48000)
-    analysis_sr = min(48000, max(8000, sr))
+    ch_mode = _effective_channel_mode(channel_mode, int(info.get("channels") or 2))
 
     t0 = max(0.0, t0)
     if dur > 0:
@@ -709,325 +883,129 @@ def prepare_server_spectrogram_stream(
         t1 = max(t0 + 0.05, t1)
     t_span = max(0.05, t1 - t0)
 
-    # FAST PATH 1: Direct byte-seek on WAV/RF64 files (handles 4+ GB WAVs in ~20ms, zero ffmpeg)
     wav = info.get("wav")
     if wav and wav.get("is_pcm_wav"):
-        data_off = wav["data_offset"]
-        data_sz = wav["data_size"]
-        bpf = wav["bytes_per_frame"]
-        total_frames = data_sz // bpf
-        half = n >> 1
-        samples_per_col = (t_span * sr) / float(cols)
-        passes = 3 if samples_per_col > n * 6 else (2 if samples_per_col > n * 2 else 1)
-
-        def _wav_gen():
-            batch_cols = 16
-            if np is not None:
-                win_np = tbl["win_np"]
-                inv_scale = tbl["inv_scale"]
-                db_span = -SPEC_DB_MIN
-                inv_db_scale = 255.0 / db_span
-                with file_path.open("rb") as f:
-                    for b_start in range(0, cols, batch_cols):
-                        if cancel_event.is_set():
-                            return
-                        b_end = min(cols, b_start + batch_cols)
-                        b_len = b_end - b_start
-                        max_mags = np.zeros((b_len, bins), dtype=np.float32)
-                        for p in range(passes):
-                            frames = np.zeros((b_len, n), dtype=np.float32)
-                            for j in range(b_len):
-                                c = b_start + j
-                                t_col = t0 + ((c + (p + 0.5) / passes) / cols) * t_span
-                                center = int(t_col * sr)
-                                start_frame = max(0, min(max(0, total_frames - n), center - half))
-                                seek_pos = data_off + start_frame * bpf
-                                max_read = max(0, (data_off + data_sz) - seek_pos)
-                                f.seek(seek_pos)
-                                raw = f.read(min(n * bpf, max_read))
-                                mono = _decode_pcm_bytes_to_mono(
-                                    raw,
-                                    wav["channels"],
-                                    wav["bits_per_sample"],
-                                    wav["audio_format"],
-                                    channel_mode=ch_mode,
-                                    fft_size=n,
-                                )
-                                seg = np.asarray(mono, dtype=np.float32)
-                                if seg.size > 0:
-                                    limit = min(n, seg.size)
-                                    frames[j, :limit] = seg[:limit] - float(seg[:limit].mean())
-                            spec = np.fft.rfft(frames * win_np, axis=1)[:, :bins]
-                            mags = np.abs(spec) * inv_scale
-                            np.maximum(max_mags, mags, out=max_mags)
-                        db = 20.0 * np.log10(max_mags + 1e-8)
-                        q = np.clip(np.rint((db + db_span) * inv_db_scale), 0, 255).astype(np.uint8)
-                        yield q.tobytes()
-                return
-
-            batch = bytearray()
-            with file_path.open("rb") as f:
-                for c in range(cols):
-                    if cancel_event.is_set():
-                        return
-                    best_row = None
-                    for p in range(passes):
-                        t_col = t0 + ((c + (p + 0.5) / passes) / cols) * t_span
-                        center = int(t_col * sr)
-                        start_frame = max(0, min(max(0, total_frames - n), center - half))
-                        seek_pos = data_off + start_frame * bpf
-                        max_read = max(0, (data_off + data_sz) - seek_pos)
-                        f.seek(seek_pos)
-                        raw = f.read(min(n * bpf, max_read))
-                        mono = _decode_pcm_bytes_to_mono(
-                            raw,
-                            wav["channels"],
-                            wav["bits_per_sample"],
-                            wav["audio_format"],
-                            channel_mode=ch_mode,
-                            fft_size=n,
-                        )
-                        row = _fft_db_u8_single(mono, fft_size=n)
-                        if best_row is None:
-                            best_row = bytearray(row)
-                        else:
-                            for k in range(bins):
-                                if row[k] > best_row[k]:
-                                    best_row[k] = row[k]
-                    batch.extend(best_row)
-                    if len(batch) >= batch_cols * bins:
-                        yield bytes(batch)
-                        batch.clear()
-            if batch and not cancel_event.is_set():
-                yield bytes(batch)
-
-        return cols, bins, sr, t0, t1, _wav_gen()
-
-    # FAST PATH 2: FFmpeg extraction for compressed 4+ GB FLAC / MP3 / OGG / M4A
-    if not FFMPEG_BIN:
-        return None
-
-    # Zoomed-in window (<= 45 seconds): single hybrid-seek decode gives 100% sample-accurate FFT
-    if t_span <= 45.0:
-        cmd = _build_accurate_ffmpeg_seek_cmd(file_path, t0, t_span, analysis_sr, channel_mode=ch_mode)
-        try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=25, check=False)
-            raw = proc.stdout
-            if proc.returncode != 0 or not raw or len(raw) < 16:
-                detail = _sanitize_ffmpeg_stderr_tail(proc.stderr)
-                if not detail and proc.returncode != 0:
-                    detail = f"ffmpeg exited with code {proc.returncode}"
-                if detail:
-                    print(f"[WARN] ffmpeg zoomed spectrogram failed ({file_path.name}): {detail}")
-                    if error_out is not None:
-                        error_out["stderr"] = detail
-                return None
-            if np is not None:
-                samples = np.frombuffer(raw, dtype="<f4")
-                total = samples.size
-            else:
-                n_s = len(raw) // 4
-                samples = struct.unpack(f"<{n_s}f", raw[: n_s * 4])
-                total = n_s
-            if total < 64:
-                detail = _sanitize_ffmpeg_stderr_tail(proc.stderr)
-                if detail:
-                    print(f"[WARN] ffmpeg zoomed spectrogram short output ({file_path.name}): {detail}")
-                    if error_out is not None:
-                        error_out["stderr"] = detail
-                return None
-
-            def _zoom_gen():
-                samples_per_col = total / float(cols)
-                if np is not None:
-                    # Fully vectorized batched multi-pass peak-hold FFT in NumPy (~10x faster)
-                    passes = 3 if samples_per_col > n * 5 else (2 if samples_per_col > n * 1.8 else 1)
-                    half = n >> 1
-                    win_np = tbl["win_np"]
-                    inv_scale = tbl["inv_scale"]
-                    db_span = -SPEC_DB_MIN
-                    max_mags = np.zeros((cols, bins), dtype=np.float32)
-
-                    for p in range(passes):
-                        if cancel_event.is_set():
-                            return
-                        frames = np.zeros((cols, n), dtype=np.float32)
-                        for c in range(cols):
-                            center = int(((c + (p + 0.5) / passes) / cols) * total)
-                            s0 = max(0, min(max(0, total - n), center - half))
-                            seg = samples[s0 : s0 + n]
-                            frames[c, : seg.size] = seg
-                        frames -= frames.mean(axis=1, keepdims=True)
-                        spec = np.fft.rfft(frames * win_np, axis=1)[:, :bins]
-                        mags = np.abs(spec) * inv_scale
-                        np.maximum(max_mags, mags, out=max_mags)
-
-                    db = 20.0 * np.log10(max_mags + 1e-8)
-                    q = np.clip(np.rint((db + db_span) * (255.0 / db_span)), 0, 255).astype(np.uint8)
-                    yield q.tobytes()
-                else:
-                    batch = bytearray()
-                    for c in range(cols):
-                        if cancel_event.is_set():
-                            return
-                        s_start = int((c / cols) * total)
-                        s_end = max(s_start + 1, int(((c + 1) / cols) * total))
-                        batch.extend(_fft_peak_hold_u8(samples, total, s_start, s_end, fft_size=n))
-                        if len(batch) >= 16 * bins:
-                            yield bytes(batch)
-                            batch.clear()
-                    if batch and not cancel_event.is_set():
-                        yield bytes(batch)
-
-            return cols, bins, analysis_sr, t0, t1, _zoom_gen()
-        except Exception as exc:
-            detail = _sanitize_ffmpeg_stderr_tail(str(exc))
-            print(f"[WARN] ffmpeg zoomed spectrogram failed ({file_path.name}): {detail}")
-            if error_out is not None and detail:
-                error_out["stderr"] = detail
+        analysis_sr = sr
+        source = _WavSampleSource(file_path, wav, ch_mode, int(t0 * sr))
+    else:
+        if not FFMPEG_BIN:
+            return None
+        analysis_sr = min(SPEC_MAX_ANALYSIS_SR, max(8000, sr))
+        source = _FfmpegSampleSource(
+            _build_accurate_ffmpeg_seek_cmd(file_path, t0, t_span, analysis_sr, channel_mode=ch_mode)
+        )
+        # Fail before any header is sent if the decoder cannot produce audio at all
+        source._read_to(1)
+        if not source.buf:
+            error_out["stderr"] = source.failed or "decoder produced no audio"
+            print(f"[WARN] spectrogram decode failed ({file_path.name}): {error_out['stderr']}")
+            source.close()
             return None
 
-    # Wide overview (> 45s, e.g. 12-minute initial view or multi-hour 4+ GB FLAC/MP3):
-    # Parallel fast input-seeking with multi-frame peak-hold & non-blocking cancellation on client abort
-    sample_cols = min(cols, 144 if cols <= 180 else (240 if cols <= 280 else 360))
-    slice_dur = max(0.08, (n * 2.0) / float(analysis_sr))
-    workers = min(12, max(4, (os.cpu_count() or 4) * 2))
+    total = max(1, int(t_span * analysis_sr))
+    full = np is not None or total / (n >> 1) <= SPEC_PURE_PYTHON_FRAME_LIMIT
+    if meta is not None:
+        meta["coverage"] = "full" if full else "sampled"
 
-    ch_args = _ffmpeg_channel_args(ch_mode)
-    active_procs: set[subprocess.Popen] = set()
-    proc_lock = threading.Lock()
-    error_logged = False
-
-    def _kill_active_overview_procs() -> None:
-        cancel_event.set()
-        with proc_lock:
-            procs = list(active_procs)
-        for p in procs:
-            try:
-                if p.poll() is None:
-                    p.kill()
-            except OSError:
-                pass
-
-    def _extract_col(c_idx: int) -> bytes:
-        nonlocal error_logged
-        if cancel_event.is_set():
-            return bytes(bins)
-        t_col = t0 + ((c_idx + 0.5) / sample_cols) * t_span
-        proc: subprocess.Popen | None = None
-        try:
-            proc = subprocess.Popen(
-                [
-                    FFMPEG_BIN, "-v", "error",
-                    "-threads", "1",
-                    "-probesize", "32768", "-analyzeduration", "0",
-                    "-flags2", "fast",
-                    "-ss", f"{t_col:.4f}",
-                    "-i", str(file_path),
-                    "-t", f"{slice_dur:.4f}",
-                    "-vn", *ch_args,
-                    "-ar", str(analysis_sr),
-                    "-f", "f32le", "pipe:1",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            with proc_lock:
-                if cancel_event.is_set():
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                    try:
-                        proc.communicate(timeout=1.0)
-                    except Exception:
-                        pass
-                    return bytes(bins)
-                active_procs.add(proc)
-
-            deadline = time.monotonic() + 8.0
-            raw = b""
-            stderr_bytes = b""
-            while True:
-                if cancel_event.is_set():
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                    try:
-                        proc.communicate(timeout=1.0)
-                    except Exception:
-                        pass
-                    return bytes(bins)
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                    try:
-                        proc.communicate(timeout=1.0)
-                    except Exception:
-                        pass
-                    return bytes(bins)
-                try:
-                    raw, stderr_bytes = proc.communicate(timeout=min(0.05, remaining))
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
-
-            if proc.returncode != 0 and not cancel_event.is_set():
-                detail = _sanitize_ffmpeg_stderr_tail(stderr_bytes) or f"ffmpeg exited with code {proc.returncode}"
-                with proc_lock:
-                    if error_out is not None and "stderr" not in error_out:
-                        error_out["stderr"] = detail
-                    if not error_logged:
-                        error_logged = True
-                        print(f"[WARN] ffmpeg overview spectrogram slice failed ({file_path.name}): {detail}")
-
-            if cancel_event.is_set() or not raw or len(raw) < 16:
-                return bytes(bins)
-            if np is not None:
-                samples = np.frombuffer(raw, dtype="<f4")
-                total = samples.size
-            else:
-                n_s = len(raw) // 4
-                samples = struct.unpack(f"<{n_s}f", raw[: n_s * 4])
-                total = n_s
-            return _fft_peak_hold_u8(samples, total, 0, total, fft_size=n)
-        except Exception as exc:
-            detail = _sanitize_ffmpeg_stderr_tail(str(exc))
-            if detail and not cancel_event.is_set():
-                with proc_lock:
-                    if error_out is not None and "stderr" not in error_out:
-                        error_out["stderr"] = detail
-                    if not error_logged:
-                        error_logged = True
-                        print(f"[WARN] ffmpeg overview spectrogram error ({file_path.name}): {detail}")
-            return bytes(bins)
-        finally:
-            if proc is not None:
-                with proc_lock:
-                    active_procs.discard(proc)
-
-    def _overview_gen():
+    def _generate():
         batch = bytearray()
-        pool = ThreadPoolExecutor(max_workers=workers)
         try:
-            for row in pool.map(_extract_col, range(sample_cols)):
+            for c in range(cols):
                 if cancel_event.is_set():
+                    return
+                first = c * total // cols
+                last = max(first + 1, (c + 1) * total // cols)
+                width = max(n, last - first + n)
+                start = max(0, (first + last - width) // 2)
+                row = _column_u8(source, start, start + width, tbl, full, cancel_event)
+                if source.failed:
+                    error_out["stderr"] = source.failed
+                    print(f"[WARN] spectrogram stopped early ({file_path.name}): {source.failed}")
                     break
-                batch.extend(row)
+                # A clean end of stream before the estimated duration is true silence-free padding
+                batch.extend(row if row is not None else bytes(bins))
                 if len(batch) >= 4 * bins:
                     yield bytes(batch)
                     batch.clear()
             if batch and not cancel_event.is_set():
                 yield bytes(batch)
         finally:
-            _kill_active_overview_procs()
-            pool.shutdown(wait=False, cancel_futures=True)
+            source.close()
 
-    return sample_cols, bins, analysis_sr, t0, t1, _overview_gen()
+    return cols, bins, analysis_sr, t0, t1, _generate()
+
+
+# =============================================================================
+# 2C. EXPORTS
+# =============================================================================
+
+def _wav_chunks(file_path: Path, wanted: tuple = (b"fmt ", b"bext", b"iXML")) -> list[tuple[bytes, bytes]]:
+    """Return (id, body) for the requested metadata chunks of a RIFF/RF64 file."""
+    found: list[tuple[bytes, bytes]] = []
+    size = file_path.stat().st_size
+    with file_path.open("rb") as f:
+        off = 12
+        for _ in range(256):
+            f.seek(off)
+            head = f.read(8)
+            if len(head) < 8:
+                break
+            cid, length = head[:4], struct.unpack("<I", head[4:])[0]
+            if cid == b"data" and length == 0xFFFFFFFF:
+                break
+            if cid in wanted and off + 8 + length <= size and length <= 1 << 24:
+                found.append((cid, f.read(length)))
+            off += 8 + length + (length & 1)
+    return found
+
+
+def _original_wav_slice(file_path: Path, wav: dict, t0: float, t1: float) -> tuple[bytes, int, int]:
+    """
+    Bit-exact excerpt of a PCM WAV: returns (header, source_offset, byte_count).
+    The fmt, bext and iXML chunks are copied unchanged. RF64 is used past 4 GB.
+    """
+    bpf = wav["bytes_per_frame"]
+    total = wav["data_size"] // bpf
+    first = max(0, min(total, int(round(t0 * wav["sample_rate"]))))
+    last = max(first, min(total, int(round(t1 * wav["sample_rate"]))))
+    count = (last - first) * bpf
+    chunks = b"".join(
+        cid + struct.pack("<I", len(body)) + body + b"\x00" * (len(body) & 1)
+        for cid, body in _wav_chunks(file_path)
+    )
+    riff_size = 4 + len(chunks) + 8 + count + (count & 1)
+    if riff_size <= 0xFFFFFFFF:
+        header = b"RIFF" + struct.pack("<I", riff_size) + b"WAVE" + chunks + b"data" + struct.pack("<I", count)
+    else:
+        ds64 = b"ds64" + struct.pack("<IQQQI", 28, riff_size + 36, count, last - first, 0)
+        header = (
+            b"RF64\xff\xff\xff\xffWAVE" + ds64 + chunks + b"data\xff\xff\xff\xff"
+        )
+    return header, wav["data_offset"] + first * bpf, count
+
+
+def _build_original_ffmpeg_cmd(file_path: Path, t0: float, t1: float, out_path: Path) -> list[str]:
+    """Decode an excerpt at source rate and channel count with no processing."""
+    # s32 holds any integer source exactly; lossy codecs decode to float
+    codec = "pcm_s32le" if file_path.suffix.lower() in (".flac", ".aiff", ".aif", ".wav") else "pcm_f32le"
+    coarse = max(0.0, t0 - 2.0)
+    cmd = [FFMPEG_BIN, "-v", "error", "-y"]
+    if coarse > 0:
+        cmd += ["-ss", f"{coarse:.4f}"]
+    cmd += [
+        "-i", str(file_path), "-vn", "-map_metadata", "0",
+        "-ss", f"{t0 - coarse:.6f}", "-t", f"{max(0.0, t1 - t0):.6f}",
+        "-c:a", codec, "-rf64", "auto", str(out_path),
+    ]
+    return cmd
+
+
+def _sha256_file(file_path: Path) -> str:
+    digest = hashlib.sha256()
+    with file_path.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 # =============================================================================
@@ -1058,6 +1036,7 @@ BRIDGE_SCRIPT = r"""
         infoUrl: item.info_url,
         specUrl: item.spec_url,
         exportUrl: item.export_url,
+        hashUrl: item.hash_url,
         forceStream: item.size > STREAM_THRESHOLD
       }
     );
@@ -1160,8 +1139,15 @@ class ResonanceHTTPServer(ThreadingMixIn, HTTPServer):
         playlist: list[Path],
         audio_dir: Path | None = None,
         recursive: bool = False,
+        token: str | None = None,
+        ssl_ctx: ssl.SSLContext | None = None,
     ):
         super().__init__(server_address, handler_cls)
+        self.token = token
+        self.ssl_ctx = ssl_ctx
+        self.hash_cache: dict[tuple, str] = {}
+        self._transcode_lock = threading.Lock()
+        self._transcode_dir: Path | None = None
         self.html_path = html_path
         self.audio_dir = audio_dir
         self.recursive = recursive
@@ -1172,6 +1158,60 @@ class ResonanceHTTPServer(ThreadingMixIn, HTTPServer):
         self.volume_percent = 80
         self.info_cache: OrderedDict[tuple[str, int, int], dict] = OrderedDict()
         self.spec_cache: OrderedDict[tuple, tuple] = OrderedDict()
+
+    def finish_request(self, request, client_address):
+        # Runs in the per-connection thread, so a slow or silent TLS client blocks only itself
+        if self.ssl_ctx is None:
+            super().finish_request(request, client_address)
+            return
+        try:
+            request.settimeout(10)
+            tls = self.ssl_ctx.wrap_socket(request, server_side=True)
+        except (OSError, ssl.SSLError):
+            return
+        try:
+            super().finish_request(tls, client_address)
+        finally:
+            self.shutdown_request(tls)
+
+    def server_close(self):
+        super().server_close()
+        # the base class calls this when binding fails, before our attributes exist
+        if getattr(self, "_transcode_dir", None) is not None:
+            shutil.rmtree(self._transcode_dir, ignore_errors=True)
+
+    def transcoded_wav(self, file_path: Path) -> Path | None:
+        """A seekable WAV copy of a file the browser cannot decode."""
+        stat = file_path.stat()
+        key = hashlib.sha1(f"{file_path}|{stat.st_mtime_ns}|{stat.st_size}".encode()).hexdigest()
+        with self._transcode_lock:
+            if self._transcode_dir is None:
+                self._transcode_dir = Path(tempfile.mkdtemp(prefix="resonance_wav_"))
+            target = self._transcode_dir / f"{key}.wav"
+            if not target.exists():
+                partial = self._transcode_dir / f"{key}.partial.wav"
+                res = subprocess.run(
+                    [FFMPEG_BIN, "-v", "error", "-y", "-i", str(file_path), "-vn",
+                     "-c:a", "pcm_s24le", "-rf64", "auto", str(partial)],
+                    capture_output=True, check=False,
+                )
+                if res.returncode != 0:
+                    print(f"[WARN] transcode failed ({file_path.name}): {_sanitize_ffmpeg_stderr_tail(res.stderr)}")
+                    partial.unlink(missing_ok=True)
+                    return None
+                partial.replace(target)
+        return target
+
+    def sha256_for(self, file_path: Path) -> str:
+        stat = file_path.stat()
+        key = (str(file_path), stat.st_mtime_ns, stat.st_size)
+        with self._lock:
+            cached = self.hash_cache.get(key)
+        if cached is None:
+            cached = _sha256_file(file_path)
+            with self._lock:
+                self.hash_cache[key] = cached
+        return cached
 
     def track_id_for(self, fp: Path) -> str:
         rel = str(fp)
@@ -1247,22 +1287,68 @@ class ResonanceHTTPServer(ThreadingMixIn, HTTPServer):
 
 class PlayerRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 120
+
+    def _host_allowed(self, host_header: str) -> bool:
+        """Reject unknown DNS names so a rebinding web page cannot reach the server."""
+        if not host_header:
+            return True
+        if host_header.startswith("["):
+            name = host_header[1:].split("]", 1)[0]
+        else:
+            name = host_header.rsplit(":", 1)[0]
+        try:
+            ipaddress.ip_address(name)
+            return True
+        except ValueError:
+            pass
+        allowed = {"localhost", socket.gethostname().lower(), str(self.server.server_address[0]).lower()}
+        return name.lower() in allowed
+
+    def _authorize(self) -> bool:
+        self._issue_cookie = False
+        host = self.headers.get("Host", "")
+        origin = self.headers.get("Origin")
+        cross_site_post = (
+            self.command == "POST" and origin is not None and urllib.parse.urlparse(origin).netloc != host
+        )
+        if not self._host_allowed(host) or cross_site_post:
+            self.close_connection = True
+            self.send_error(HTTPStatus.FORBIDDEN, "Request from another site refused")
+            return False
+        if self.server.token is None:
+            return True
+        expected = self.server.token.encode()
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if hmac.compare_digest(query.get("token", [""])[0].encode(), expected):
+            self._issue_cookie = True
+            return True
+        for part in self.headers.get("Cookie", "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == "resonance_token" and hmac.compare_digest(value.encode(), expected):
+                return True
+        self.close_connection = True
+        self.send_error(HTTPStatus.UNAUTHORIZED, "Open the address printed by the server, including ?token=")
+        return False
 
     def log_message(self, fmt: str, *args) -> None:
         sys.stdout.write(f"[{self.address_string()}] {fmt % args}\n")
 
-    def _send_cors_headers(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header(
-            "Access-Control-Expose-Headers",
-            "Content-Range, Accept-Ranges, Content-Length, "
-            "X-Spec-Cols, X-Spec-Bins, X-Spec-SampleRate, X-Spec-DbMin, X-Spec-T0, X-Spec-T1",
-        )
+    def _send_common_headers(self) -> None:
+        # No CORS headers: only the page served from here may read responses
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if getattr(self, "_issue_cookie", False):
+            secure = "; Secure" if self.server.ssl_ctx is not None else ""
+            self.send_header(
+                "Set-Cookie",
+                f"resonance_token={self.server.token}; Path=/; HttpOnly; SameSite=Strict{secure}",
+            )
 
     def _send_json(self, payload: dict, status: int = HTTPStatus.OK, head_only: bool = False) -> None:
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
-        self._send_cors_headers()
+        self._send_common_headers()
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -1291,6 +1377,7 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
                 "info_url": f"/api/info/{tid}",
                 "spec_url": f"/api/spectrogram/{tid}",
                 "export_url": f"/api/export/{tid}",
+                "hash_url": f"/api/hash/{tid}",
             })
         self._send_json(
             {
@@ -1307,9 +1394,16 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
         if file_path is None or not file_path.exists():
             self.send_error(HTTPStatus.NOT_FOUND, "Track not found")
             return
-        info = self.server.get_audio_info(file_path)
+        try:
+            info = self.server.get_audio_info(file_path)
+        except OSError as exc:
+            self._send_json({"error": f"Cannot read file: {exc.strerror}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+        wav = info.get("wav") or {}
         self._send_json(
             {
+                "warnings": wav.get("warnings", []),
+                "bits_per_sample": wav.get("bits_per_sample"),
                 "name": info["name"],
                 "size": info["size"],
                 "duration": info["duration"],
@@ -1346,6 +1440,13 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
             return
 
         file_size = file_path.stat().st_size
+        # A browser trusts the header, so a wrapped size is served behind a corrected RF64 one
+        header, data_offset = b"", 0
+        if file_path.suffix.lower() == ".wav" and file_size > 0xFFFFFFFF:
+            wav = self.server.get_audio_info(file_path).get("wav")
+            if wav and wav.get("wrapped"):
+                header, data_offset, count = _original_wav_slice(file_path, wav, 0.0, wav["duration"])
+                file_size = len(header) + count
         ctype, _ = mimetypes.guess_type(str(file_path))
         if not ctype:
             ext = file_path.suffix.lower()
@@ -1368,7 +1469,7 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
         if range_header and range_header.lower().startswith("bytes="):
             if file_size <= 0:
                 self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                self._send_cors_headers()
+                self._send_common_headers()
                 self.send_header("Content-Range", "bytes */0")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -1388,7 +1489,7 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
 
                 if start < 0 or start >= file_size or end < start:
                     self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                    self._send_cors_headers()
+                    self._send_common_headers()
                     self.send_header("Content-Range", f"bytes */{file_size}")
                     self.send_header("Content-Length", "0")
                     self.end_headers()
@@ -1398,7 +1499,7 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
                 status = HTTPStatus.PARTIAL_CONTENT
             except ValueError:
                 self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                self._send_cors_headers()
+                self._send_common_headers()
                 self.send_header("Content-Range", f"bytes */{file_size}")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -1406,7 +1507,7 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
 
         content_len = (end - start) + 1 if file_size > 0 else 0
         self.send_response(status)
-        self._send_cors_headers()
+        self._send_common_headers()
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(content_len))
@@ -1421,8 +1522,14 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
         chunk_size = 65536
         try:
             with file_path.open("rb") as f:
-                f.seek(start)
                 remaining = content_len
+                if header:
+                    part = header[start : start + remaining]
+                    self.wfile.write(part)
+                    remaining -= len(part)
+                    f.seek(data_offset + max(0, start - len(header)))
+                else:
+                    f.seek(start)
                 while remaining > 0:
                     data = f.read(min(chunk_size, remaining))
                     if not data:
@@ -1433,366 +1540,284 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
             pass
 
     def do_OPTIONS(self) -> None:
+        if not self._authorize():
+            return
         self.send_response(HTTPStatus.NO_CONTENT)
-        self._send_cors_headers()
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Range")
+        self._send_common_headers()
+        self.send_header("Allow", "GET, POST, HEAD, OPTIONS")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_HEAD(self) -> None:
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
-        if path.startswith("/api/audio/"):
-            file_path = self._parse_track_ref("/api/audio/", path)
-            if file_path is None:
-                self.send_error(HTTPStatus.NOT_FOUND, "Track not found")
-                return
-            self._serve_audio_stream(file_path, head_only=True)
-            return
-        if path in ("/", "/index.html", f"/{self.server.html_path.name}"):
-            if not self.server.html_path.exists():
-                self.send_error(HTTPStatus.NOT_FOUND, f"Missing {self.server.html_path.name}")
-                return
-            body = self._build_injected_html()
-            self.send_response(HTTPStatus.OK)
-            self._send_cors_headers()
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            return
-        if path == "/api/playlist":
-            self._handle_playlist(head_only=True)
-            return
-        if path.startswith("/api/info/"):
-            self._handle_info(path, head_only=True)
-            return
-        if path == "/api/volume":
-            self._handle_volume_get(head_only=True)
-            return
-        self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+        self._route(head_only=True)
 
     def do_GET(self) -> None:
+        self._route(head_only=False)
+
+    def _route(self, head_only: bool) -> None:
+        if not self._authorize():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
 
-        # 1. Serve main HTML player with host bridge injected
         if path in ("/", "/index.html", f"/{self.server.html_path.name}"):
-            if not self.server.html_path.exists():
-                self.send_error(HTTPStatus.NOT_FOUND, f"Missing {self.server.html_path.name}")
+            self._serve_player(head_only)
+        elif path == "/api/playlist":
+            self._handle_playlist(head_only=head_only)
+        elif path.startswith("/api/info/"):
+            self._handle_info(path, head_only=head_only)
+        elif path == "/api/volume":
+            self._handle_volume_get(head_only=head_only)
+        elif path.startswith("/api/audio/"):
+            self._handle_audio(path, query, head_only)
+        elif not head_only and path.startswith("/api/spectrogram/"):
+            self._handle_spectrogram(path, query)
+        elif not head_only and path.startswith("/api/export/"):
+            self._handle_export(path, query)
+        elif not head_only and path.startswith("/api/hash/"):
+            file_path = self._existing_track("/api/hash/", path)
+            if file_path is not None:
+                self._send_json({"sha256": self.server.sha256_for(file_path), "size": file_path.stat().st_size})
+        else:
+            self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+
+    def _existing_track(self, prefix: str, path: str) -> Path | None:
+        file_path = self._parse_track_ref(prefix, path)
+        if file_path is None or not file_path.exists():
+            self.send_error(HTTPStatus.NOT_FOUND, "Track not found")
+            return None
+        return file_path
+
+    def _serve_player(self, head_only: bool) -> None:
+        if not self.server.html_path.exists():
+            self.send_error(HTTPStatus.NOT_FOUND, f"Missing {self.server.html_path.name}")
+            return
+        body = self._build_injected_html()
+        self.send_response(HTTPStatus.OK)
+        self._send_common_headers()
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if head_only:
+            return
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def _handle_audio(self, path: str, query: dict, head_only: bool) -> None:
+        file_path = self._existing_track("/api/audio/", path)
+        if file_path is None:
+            return
+        if query.get("as", [""])[0] == "wav":
+            converted = self.server.transcoded_wav(file_path) if FFMPEG_BIN else None
+            if converted is None:
+                self._send_json(
+                    {"error": "This format cannot be converted (ffmpeg needed)"},
+                    status=HTTPStatus.SERVICE_UNAVAILABLE,
+                )
                 return
-            body = self._build_injected_html()
-            self.send_response(HTTPStatus.OK)
-            self._send_cors_headers()
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
+            file_path = converted
+        self._serve_audio_stream(file_path, head_only=head_only)
+
+    def _send_spec_headers(self, length: int, cols: int, bins: int, sr: int, t0: float, t1: float, coverage: str) -> None:
+        self.send_response(HTTPStatus.OK)
+        self._send_common_headers()
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(length))
+        self.send_header("X-Spec-Cols", str(cols))
+        self.send_header("X-Spec-Bins", str(bins))
+        self.send_header("X-Spec-SampleRate", str(sr))
+        self.send_header("X-Spec-DbMin", str(int(SPEC_DB_MIN)))
+        self.send_header("X-Spec-T0", f"{t0:.4f}")
+        self.send_header("X-Spec-T1", f"{t1:.4f}")
+        self.send_header("X-Spec-Coverage", coverage)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def _handle_spectrogram(self, path: str, query: dict) -> None:
+        file_path = self._existing_track("/api/spectrogram/", path)
+        if file_path is None:
+            return
+        info = self.server.get_audio_info(file_path)
+        dur = float(info.get("duration") or 0.0)
+        try:
+            t0 = float(query.get("t0", ["0"])[0])
+            t1 = float(query.get("t1", [str(dur if dur > 0 else 60.0)])[0])
+            cols = int(query.get("cols", ["240"])[0])
+            req_fft = int(query.get("fft", [str(SPEC_FFT_SIZE)])[0])
+            if not (math.isfinite(t0) and math.isfinite(t1)):
+                raise ValueError("Non-finite spectrogram bounds")
+            if req_fft not in (1024, 2048, 4096):
+                req_fft = SPEC_FFT_SIZE
+            ch_mode = _effective_channel_mode(query.get("ch", ["L+R"])[0], int(info.get("channels") or 2))
+        except ValueError:
+            self.send_error(HTTPStatus.BAD_REQUEST, "Invalid spectrogram query parameters")
+            return
+
+        stat = file_path.stat()
+        cache_key = (
+            str(file_path), stat.st_mtime_ns, stat.st_size,
+            round(t0, 4), round(t1, 4), cols, req_fft, ch_mode,
+        )
+        cached = self.server.get_cached_spec(cache_key)
+        if cached is not None:
+            raw_bytes, *shape = cached
             try:
-                self.wfile.write(body)
+                self._send_spec_headers(len(raw_bytes), *shape)
+                self.wfile.write(raw_bytes)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
             return
 
-        # 2. Mounted directory playlist
-        if path == "/api/playlist":
-            self._handle_playlist(head_only=False)
-            return
-
-        # 3. Audio file metadata probe
-        if path.startswith("/api/info/"):
-            self._handle_info(path, head_only=False)
-            return
-
-        # 4. Audio file HTTP Range streaming
-        if path.startswith("/api/audio/"):
-            file_path = self._parse_track_ref("/api/audio/", path)
-            if file_path is None:
-                self.send_error(HTTPStatus.NOT_FOUND, "Track not found")
-                return
-            self._serve_audio_stream(file_path, head_only=False)
-            return
-
-        # 5. Viewport Multi-Resolution Spectrogram streaming (WAV byte-seek + FFmpeg hybrid seek)
-        if path.startswith("/api/spectrogram/"):
-            file_path = self._parse_track_ref("/api/spectrogram/", path)
-            if file_path is None or not file_path.exists():
-                self.send_error(HTTPStatus.NOT_FOUND, "Track not found")
-                return
-
-            info = self.server.get_audio_info(file_path)
-            dur = float(info.get("duration") or 0.0)
-            try:
-                t0 = float(query.get("t0", ["0"])[0])
-                t1 = float(query.get("t1", [str(dur if dur > 0 else 60.0)])[0])
-                cols = int(query.get("cols", ["240"])[0])
-                req_fft = int(query.get("fft", [str(SPEC_FFT_SIZE)])[0])
-                if not (math.isfinite(t0) and math.isfinite(t1)):
-                    raise ValueError("Non-finite spectrogram bounds")
-                if req_fft not in (1024, 2048, 4096):
-                    req_fft = SPEC_FFT_SIZE
-                ch_mode = _normalize_channel_mode(query.get("ch", ["L+R"])[0])
-            except ValueError:
-                self.send_error(HTTPStatus.BAD_REQUEST, "Invalid spectrogram query parameters")
-                return
-
-            stat = file_path.stat()
-            cache_key = (
-                str(file_path), stat.st_mtime_ns, stat.st_size,
-                round(t0, 4), round(t1, 4), cols, req_fft, ch_mode,
-            )
-            cached = self.server.get_cached_spec(cache_key)
-            if cached is not None:
-                raw_bytes, actual_cols, actual_bins, analysis_sr, c_t0, c_t1 = cached
-                self.send_response(HTTPStatus.OK)
-                self._send_cors_headers()
-                self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Length", str(len(raw_bytes)))
-                self.send_header("X-Spec-Cols", str(actual_cols))
-                self.send_header("X-Spec-Bins", str(actual_bins))
-                self.send_header("X-Spec-SampleRate", str(analysis_sr))
-                self.send_header("X-Spec-DbMin", str(int(SPEC_DB_MIN)))
-                self.send_header("X-Spec-T0", f"{c_t0:.4f}")
-                self.send_header("X-Spec-T1", f"{c_t1:.4f}")
-                self.send_header("Cache-Control", "public, max-age=300")
-                self.end_headers()
-                try:
-                    self.wfile.write(raw_bytes)
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                    pass
-                return
-
-            cancel_event = threading.Event()
-            error_out: dict = {}
-            prep = prepare_server_spectrogram_stream(
-                file_path,
-                t0,
-                t1,
-                cols,
-                info,
-                fft_size=req_fft,
-                channel_mode=ch_mode,
-                cancel_event=cancel_event,
-                error_out=error_out,
-            )
-            if prep is None:
-                is_pcm_wav = bool(info.get("wav") and info["wav"].get("is_pcm_wav"))
-                if not FFMPEG_BIN and not is_pcm_wav:
-                    self._send_json(
-                        {"error": "Server spectrogram requires ffmpeg for compressed formats (FLAC/MP3)"},
-                        status=HTTPStatus.SERVICE_UNAVAILABLE,
-                    )
-                else:
-                    detail = error_out.get("stderr") or "Unable to decode audio spectrogram"
-                    print(f"[WARN] /api/spectrogram/ failed ({file_path.name}): {detail}")
-                    self._send_json(
-                        {"error": "Server spectrogram ffmpeg decode failed", "detail": detail},
-                        status=HTTPStatus.INTERNAL_SERVER_ERROR,
-                    )
-                return
-
-            actual_cols, actual_bins, analysis_sr, c_t0, c_t1, chunk_iter = prep
-            total_bytes = actual_cols * actual_bins
-            assembled = bytearray()
-            completed_ok = False
-            try:
-                self.send_response(HTTPStatus.OK)
-                self._send_cors_headers()
-                self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Length", str(total_bytes))
-                self.send_header("X-Spec-Cols", str(actual_cols))
-                self.send_header("X-Spec-Bins", str(actual_bins))
-                self.send_header("X-Spec-SampleRate", str(analysis_sr))
-                self.send_header("X-Spec-DbMin", str(int(SPEC_DB_MIN)))
-                self.send_header("X-Spec-T0", f"{c_t0:.4f}")
-                self.send_header("X-Spec-T1", f"{c_t1:.4f}")
-                self.send_header("Cache-Control", "public, max-age=300")
-                self.end_headers()
-
-                for chunk in chunk_iter:
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-                    assembled.extend(chunk)
-                completed_ok = not cancel_event.is_set()
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                cancel_event.set()
-                self.close_connection = True
-                return
-            finally:
-                cancel_event.set()
-                if hasattr(chunk_iter, "close"):
-                    chunk_iter.close()
-
-            if completed_ok and len(assembled) == total_bytes and not error_out.get("stderr"):
-                self.server.put_cached_spec(
-                    cache_key,
-                    (bytes(assembled), actual_cols, actual_bins, analysis_sr, c_t0, c_t1),
-                )
-            return
-
-        # 6. Server-side filtered WAV export (for large >96MB server tracks via FFmpeg)
-        if path.startswith("/api/export/"):
-            file_path = self._parse_track_ref("/api/export/", path)
-            if file_path is None or not file_path.exists():
-                self.send_error(HTTPStatus.NOT_FOUND, "Track not found")
-                return
-            if not FFMPEG_BIN:
+        cancel_event = threading.Event()
+        error_out: dict = {}
+        meta: dict = {}
+        prep = prepare_server_spectrogram_stream(
+            file_path, t0, t1, cols, info, fft_size=req_fft, channel_mode=ch_mode,
+            cancel_event=cancel_event, error_out=error_out, meta=meta,
+        )
+        if prep is None:
+            is_pcm_wav = bool(info.get("wav") and info["wav"].get("is_pcm_wav"))
+            if not FFMPEG_BIN and not is_pcm_wav:
                 self._send_json(
-                    {"error": "Server export requires ffmpeg"},
+                    {"error": "Server spectrogram requires ffmpeg for compressed formats (FLAC/MP3)"},
                     status=HTTPStatus.SERVICE_UNAVAILABLE,
                 )
-                return
-
-            info = self.server.get_audio_info(file_path)
-            dur = float(info.get("duration") or 0.0)
-            try:
-                raw_t0 = float(query.get("t0", ["0"])[0])
-                t1_default = dur if dur > 0 else 60.0
-                raw_t1 = float(query.get("t1", [str(t1_default)])[0])
-                f0 = float(query.get("f0", ["0"])[0])
-                f1 = float(query.get("f1", ["0"])[0])
-                raw_speed = float(query.get("speed", ["1.0"])[0])
-                raw_vol = float(query.get("vol", ["100"])[0])
-                eq_raw = query.get("eq", [""])[0]
-                raw_eq = [float(x) for x in eq_raw.split(",") if x.strip()][:8]
-                if not all(math.isfinite(v) for v in (raw_t0, raw_t1, f0, f1, raw_speed, raw_vol, *raw_eq)):
-                    raise ValueError("Non-finite export parameter")
-                t0 = max(0.0, raw_t0)
-                if dur > 0:
-                    t1 = min(dur, max(t0 + 0.05, raw_t1))
-                else:
-                    t1 = max(t0 + 0.05, raw_t1)
-                ch_mode = _normalize_channel_mode(query.get("ch", ["L+R"])[0])
-                speed = max(0.25, min(2.0, raw_speed))
-                vol_pct = max(0.0, min(300.0, raw_vol))
-                eq_gains = [max(-12.0, min(12.0, g)) for g in raw_eq]
-            except ValueError:
+            else:
+                detail = error_out.get("stderr") or "Unable to decode audio spectrogram"
+                print(f"[WARN] /api/spectrogram/ failed ({file_path.name}): {detail}")
                 self._send_json(
-                    {"error": "Invalid export query parameters"},
-                    status=HTTPStatus.BAD_REQUEST,
-                )
-                return
-
-            cmd = _build_accurate_ffmpeg_export_cmd(
-                file_path,
-                t0,
-                t1,
-                f0,
-                f1,
-                ch_mode=ch_mode,
-                speed=speed,
-                vol_pct=vol_pct,
-                eq_gains=eq_gains,
-            )
-
-            try:
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            except OSError as exc:
-                detail = _sanitize_ffmpeg_stderr_tail(str(exc)) or "Failed to launch ffmpeg"
-                print(f"[WARN] /api/export/ spawn failed ({file_path.name}): {detail}")
-                self._send_json(
-                    {"error": "Server export failed", "detail": detail},
+                    {"error": "Server spectrogram ffmpeg decode failed", "detail": detail},
                     status=HTTPStatus.INTERNAL_SERVER_ERROR,
                 )
-                return
+            return
 
-            stderr_buf = bytearray()
+        actual_cols, actual_bins, analysis_sr, c_t0, c_t1, chunk_iter = prep
+        shape = (actual_cols, actual_bins, analysis_sr, c_t0, c_t1, meta.get("coverage", "full"))
+        total_bytes = actual_cols * actual_bins
+        assembled = bytearray()
+        try:
+            self._send_spec_headers(total_bytes, *shape)
+            for chunk in chunk_iter:
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                assembled.extend(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            cancel_event.set()
+        finally:
+            chunk_iter.close()
 
-            def _drain_stderr() -> None:
-                try:
-                    if proc.stderr is None:
-                        return
-                    while True:
-                        chunk = proc.stderr.read(4096)
-                        if not chunk:
-                            break
-                        stderr_buf.extend(chunk)
-                        if len(stderr_buf) > 4096:
-                            del stderr_buf[:-4096]
-                except Exception:
-                    pass
-                finally:
-                    if proc.stderr is not None:
-                        try:
-                            proc.stderr.close()
-                        except OSError:
-                            pass
+        if len(assembled) != total_bytes or error_out.get("stderr"):
+            # A short body is how the player learns that columns are missing
+            self.close_connection = True
+        elif not cancel_event.is_set():
+            self.server.put_cached_spec(cache_key, (bytes(assembled), *shape))
 
-            stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
-            stderr_thread.start()
+    def _handle_export(self, path: str, query: dict) -> None:
+        file_path = self._existing_track("/api/export/", path)
+        if file_path is None:
+            return
+        info = self.server.get_audio_info(file_path)
+        dur = float(info.get("duration") or 0.0)
+        try:
+            raw_t0 = float(query.get("t0", ["0"])[0])
+            raw_t1 = float(query.get("t1", [str(dur if dur > 0 else 60.0)])[0])
+            f0 = float(query.get("f0", ["0"])[0])
+            f1 = float(query.get("f1", ["0"])[0])
+            raw_speed = float(query.get("speed", ["1.0"])[0])
+            raw_vol = float(query.get("vol", ["100"])[0])
+            denoise = float(query.get("denoise", ["0"])[0])
+            eq_raw = query.get("eq", [""])[0]
+            raw_eq = [float(x) for x in eq_raw.split(",") if x.strip()][:8]
+            if not all(math.isfinite(v) for v in (raw_t0, raw_t1, f0, f1, raw_speed, raw_vol, denoise, *raw_eq)):
+                raise ValueError("Non-finite export parameter")
+            export_ch = _effective_channel_mode(query.get("ch", ["L+R"])[0], int(info.get("channels") or 2))
+        except ValueError:
+            self._send_json({"error": "Invalid export query parameters"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        t0 = max(0.0, raw_t0)
+        t1 = max(t0 + 0.001, min(dur, raw_t1) if dur > 0 else raw_t1)
+        original = query.get("mode", [""])[0] == "original"
+        stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", file_path.stem).lower()
+        span = f"{t0:.3f}-{t1:.3f}s"
 
+        wav = info.get("wav")
+        if original and wav and wav.get("is_pcm_wav"):
+            header, offset, count = _original_wav_slice(file_path, wav, t0, t1)
+            self._send_wav(f"{stem}_original_{span}.wav", file_path, offset, count, header)
+            return
+        if not original and denoise > 0.001:
+            self._send_json(
+                {"error": "The server cannot apply denoise. Export a shorter selection or turn denoise off."},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        if not FFMPEG_BIN:
+            self._send_json({"error": "Server export requires ffmpeg"}, status=HTTPStatus.SERVICE_UNAVAILABLE)
+            return
+
+        speed = max(0.25, min(2.0, raw_speed))
+        estimate = int((t1 - t0) / speed * int(info.get("sample_rate") or 48000) * int(info.get("channels") or 2) * 4)
+        if shutil.disk_usage(tempfile.gettempdir()).free < estimate + (64 << 20):
+            self._send_json({"error": "Not enough free disk space for this export"}, status=HTTPStatus.INSUFFICIENT_STORAGE)
+            return
+
+        with tempfile.TemporaryDirectory(prefix="resonance_export_") as tmp:
+            out_path = Path(tmp) / "export.wav"
+            if original:
+                cmd = _build_original_ffmpeg_cmd(file_path, t0, t1, out_path)
+                name = f"{stem}_original_{span}.wav"
+            else:
+                cmd = _build_accurate_ffmpeg_export_cmd(
+                    file_path, t0, t1, f0, f1, ch_mode=export_ch, speed=speed,
+                    vol_pct=max(0.0, min(300.0, raw_vol)),
+                    eq_gains=[max(-12.0, min(12.0, g)) for g in raw_eq],
+                    out_path=str(out_path), src_sr=int(info.get("sample_rate") or 48000),
+                )
+                name = f"{stem}_processed_{span}.wav"
             try:
-                first_chunk = proc.stdout.read(65536) if proc.stdout is not None else b""
-                if not first_chunk:
-                    rc = proc.wait()
-                    stderr_thread.join(timeout=2.0)
-                    detail = _sanitize_ffmpeg_stderr_tail(bytes(stderr_buf)) or f"ffmpeg exited with code {rc}"
-                    print(f"[WARN] /api/export/ failed ({file_path.name}): {detail}")
-                    self._send_json(
-                        {"error": "Server export failed", "detail": detail},
-                        status=HTTPStatus.INTERNAL_SERVER_ERROR,
-                    )
-                    return
+                res = subprocess.run(cmd, capture_output=True, check=False)
+                failed = res.returncode != 0 or not out_path.exists() or out_path.stat().st_size <= 44
+                detail = _sanitize_ffmpeg_stderr_tail(res.stderr) or f"ffmpeg exited with code {res.returncode}"
+            except OSError as exc:
+                failed, detail = True, _sanitize_ffmpeg_stderr_tail(str(exc))
+            if failed:
+                print(f"[WARN] /api/export/ failed ({file_path.name}): {detail}")
+                self._send_json({"error": "Server export failed", "detail": detail}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            self._send_wav(name, out_path, 0, out_path.stat().st_size)
 
-                stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", file_path.stem).lower()
-                suffix = "bandpass" if (f0 > 20.0 or (f1 > 0 and f1 < 23900.0)) else "filtered"
-                self.send_response(HTTPStatus.OK)
-                self._send_cors_headers()
-                self.send_header("Content-Type", "audio/wav")
-                self.send_header("Content-Disposition", f'attachment; filename="{stem}_{suffix}.wav"')
-                self.send_header("Transfer-Encoding", "chunked")
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-
-                def _write_chunk(data: bytes) -> None:
-                    self.wfile.write(f"{len(data):X}\r\n".encode("ascii") + data + b"\r\n")
-                    self.wfile.flush()
-
-                _write_chunk(first_chunk)
-                while True:
-                    chunk = proc.stdout.read(65536) if proc.stdout is not None else b""
-                    if not chunk:
-                        break
-                    _write_chunk(chunk)
-
-                rc = proc.wait()
-                stderr_thread.join(timeout=2.0)
-                if rc == 0:
-                    self.wfile.write(b"0\r\n\r\n")
-                    self.wfile.flush()
-                else:
-                    detail = _sanitize_ffmpeg_stderr_tail(bytes(stderr_buf)) or f"ffmpeg exited with code {rc}"
-                    print(f"[WARN] /api/export/ failed mid-stream ({file_path.name}): {detail}")
-                    self.close_connection = True
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                self.close_connection = True
-            finally:
-                if proc.poll() is None:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                if proc.stdout is not None:
-                    try:
-                        proc.stdout.close()
-                    except OSError:
-                        pass
-                try:
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    pass
-                stderr_thread.join(timeout=1.0)
-            return
-
-        # 7. Volume state getter
-        if path == "/api/volume":
-            self._handle_volume_get(head_only=False)
-            return
-
-        self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+    def _send_wav(self, name: str, source: Path, offset: int, count: int, header: bytes = b"") -> None:
+        pad = b"\x00" * (count & 1) if header else b""
+        try:
+            self.send_response(HTTPStatus.OK)
+            self._send_common_headers()
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+            self.send_header("Content-Length", str(len(header) + count + len(pad)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(header)
+            with source.open("rb") as f:
+                f.seek(offset)
+                remaining = count
+                while remaining > 0:
+                    data = f.read(min(65536, remaining))
+                    if not data:
+                        self.close_connection = True
+                        return
+                    self.wfile.write(data)
+                    remaining -= len(data)
+            self.wfile.write(pad)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            self.close_connection = True
 
     def do_POST(self) -> None:
+        if not self._authorize():
+            return
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/volume":
             try:
@@ -1877,35 +1902,34 @@ def create_temp_ssl_context() -> ssl.SSLContext | None:
         return None
 
 
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Host Resonance Industrial Spectrogram Audio Player with 4+ GB streaming & FFT support."
     )
-    parser.add_argument(
-        "--dir", "-d", type=str, default=None,
-        help="Path to a local audio folder to mount and stream automatically."
-    )
-    parser.add_argument(
-        "--recursive", "-r", action="store_true",
-        help="Recursively include subfolders when scanning --dir."
-    )
-    parser.add_argument(
-        "--html", type=str, default=None,
-        help="Path to spectrogram_player.html (defaults to same directory as this script)."
-    )
+    parser.add_argument("--dir", "-d", type=str, default=None,
+                        help="Path to a local audio folder to mount and stream automatically.")
+    parser.add_argument("--recursive", "-r", action="store_true",
+                        help="Recursively include subfolders when scanning --dir.")
+    parser.add_argument("--html", type=str, default=None,
+                        help="Path to spectrogram_player.html (defaults to same directory as this script).")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="Bind host (use 0.0.0.0 for LAN/Android).")
     parser.add_argument("--port", "-p", type=int, default=8000, help="Port to listen on (default: 8000).")
     parser.add_argument("--https", action="store_true", help="Serve over self-signed HTTPS (for LAN AudioWorklet).")
     parser.add_argument("--no-open", action="store_true", help="Do not auto-open the browser.")
-    parser.add_argument(
-        "--install-deps", action="store_true",
-        help="Automatically download and install missing dependencies (ffmpeg, numpy) without prompting."
-    )
-    parser.add_argument(
-        "--no-deps-prompt", action="store_true",
-        help="Skip interactive prompt for missing optional dependencies."
-    )
+    parser.add_argument("--install-deps", action="store_true",
+                        help="Automatically download and install missing dependencies (ffmpeg, numpy) without prompting.")
+    parser.add_argument("--no-deps-prompt", action="store_true",
+                        help="Skip interactive prompt for missing optional dependencies.")
     args = parser.parse_args()
+
+    audio_dir: Path | None = None
+    playlist: list[Path] = []
+    if args.dir:
+        audio_dir = Path(args.dir).expanduser().resolve()
+        if not audio_dir.is_dir():
+            print(f"[ERROR] --dir is not a folder: {audio_dir}")
+            sys.exit(2)
 
     if deps_installer is not None:
         res = deps_installer.prompt_and_install_dependencies(
@@ -1922,43 +1946,49 @@ def main() -> None:
         print("        Place spectrogram_player.html in the same folder or pass --html <path>.")
         sys.exit(1)
 
-    audio_dir: Path | None = None
-    playlist: list[Path] = []
-    if args.dir:
-        audio_dir = Path(args.dir).expanduser().resolve()
+    if audio_dir is not None:
         playlist = scan_audio_directory(audio_dir, recursive=args.recursive)
         print(f"[INFO] Mounted directory: {audio_dir} ({len(playlist)} audio file(s))")
 
-    server = ResonanceHTTPServer(
-        (args.host, args.port),
-        PlayerRequestHandler,
-        html_path,
-        playlist,
-        audio_dir=audio_dir,
-        recursive=args.recursive,
-    )
+    loopback = args.host in ("127.0.0.1", "localhost", "::1")
+    try:
+        server = ResonanceHTTPServer(
+            (args.host, args.port),
+            PlayerRequestHandler,
+            html_path,
+            playlist,
+            audio_dir=audio_dir,
+            recursive=args.recursive,
+            token=None if loopback else secrets.token_urlsafe(16),
+            ssl_ctx=create_temp_ssl_context() if args.https else None,
+        )
+    except OSError as exc:
+        print(f"[ERROR] Cannot listen on {args.host}:{args.port}: {exc.strerror}. Try --port <number>.")
+        sys.exit(1)
 
-    scheme = "http"
-    if args.https:
-        ssl_ctx = create_temp_ssl_context()
-        if ssl_ctx is not None:
-            server.socket = ssl_ctx.wrap_socket(server.socket, server_side=True)
-            scheme = "https"
-
-    display_host = "localhost" if args.host in ("127.0.0.1", "0.0.0.0") else args.host
-    url = f"{scheme}://{display_host}:{args.port}/"
+    scheme = "https" if server.ssl_ctx is not None else "http"
+    port = server.server_address[1]
+    url = f"{scheme}://localhost:{port}/" if args.host in ("127.0.0.1", "0.0.0.0") else f"{scheme}://{args.host}:{port}/"
+    suffix = f"?token={server.token}" if server.token else ""
 
     print("=" * 64)
-    print(f"  Resonance Player Host Server running at: {url}")
+    print(f"  Resonance Player Host Server running at: {url}{suffix}")
+    if not loopback:
+        lan_ip = _detect_lan_ip() if args.host == "0.0.0.0" else args.host
+        if lan_ip:
+            print(f"  From another device : {scheme}://{lan_ip}:{port}/{suffix}")
+        if scheme == "http":
+            print("  WARNING: plain HTTP on a network. Audio and token can be read in transit,")
+            print("           and denoise / pitch-preserving speed are unavailable. Add --https.")
     print(f"  HTML Player : {html_path.name}")
-    print(f"  FFmpeg      : {'OK (' + FFMPEG_BIN + ')' if FFMPEG_BIN else 'NOT FOUND (WAV slice + Live FFT only)'}")
-    print(f"  NumPy FFT   : {'ENABLED (Vectorized)' if np is not None else 'Pure-Python Fallback'}")
+    print(f"  FFmpeg      : {'OK (' + FFMPEG_BIN + ')' if FFMPEG_BIN else 'NOT FOUND (WAV only; no compressed spectrograms)'}")
+    print(f"  NumPy FFT   : {'ENABLED (Vectorized)' if np is not None else 'NOT FOUND (long overviews are sampled previews)'}")
     print("  Press Ctrl+C to stop.")
     print("=" * 64)
 
     if not args.no_open:
         try:
-            webbrowser.open(url)
+            webbrowser.open(url + suffix)
         except Exception:
             pass
 

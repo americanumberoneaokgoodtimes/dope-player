@@ -157,12 +157,10 @@ const pitchWorkletBlock = extractBlock(/const PITCH_SHIFTER_WORKLET_CODE = `[\s\
 
 const fnBlocks = [
   extractFn('computeDenoiseFilterParams'),
-  extractFn('shouldEngageExportLimiter'),
   extractFn('getActiveSpectralSelection'),
   extractFn('applySpectralRoiMaskToChannels'),
   extractFn('runWorkletProcessorOffline'),
   extractFn('readSafeHttpErrorDetail'),
-  extractFn('exportFilteredAudioWav'),
   extractFn('ensureAudioGraph'),
   extractFn('stopSourceNode'),
   extractFn('startPlayback')
@@ -206,6 +204,7 @@ const factoryCode = `
   const toasts = [];
   function showToast(msg) { toasts.push(msg); }
   function applyChannelRouting() {}
+  function routeSource(source, destination) { source.connect(destination); }
   function applyBandpassFilters() {}
   function applyEqParams() {}
   function applyDenoiseParams() {}
@@ -224,11 +223,9 @@ const factoryCode = `
   return {
     state, toasts,
     computeDenoiseFilterParams,
-    shouldEngageExportLimiter,
     getActiveSpectralSelection,
     applySpectralRoiMaskToChannels,
     runWorkletProcessorOffline,
-    exportFilteredAudioWav,
     ensureAudioGraph,
     startPlayback,
     getAudioCtx: () => audioCtx
@@ -403,11 +400,6 @@ const env = new Function('window', 'document', 'URL', 'Blob', 'AudioWorkletNode'
   assert(Math.abs(pMax.windCutoffHz - 75) < 1e-6);
   assert(Math.abs(pMax.hissGainDb - (-15)) < 1e-6);
 
-  // 2. shouldEngageExportLimiter predicate
-  assert.strictEqual(app.shouldEngageExportLimiter(100, [0, -3, 0, 0, 0, 0, 0, 0]), false);
-  assert.strictEqual(app.shouldEngageExportLimiter(101, [0, 0, 0, 0, 0, 0, 0, 0]), true);
-  assert.strictEqual(app.shouldEngageExportLimiter(100, [0, 2.5, 0, 0, 0, 0, 0, 0]), true);
-
   // 3. applySpectralRoiMaskToChannels spectral isolation + DC rejection + immutability
   const sr = 48000;
   const nTest = 8192;
@@ -434,96 +426,9 @@ const env = new Function('window', 'document', 'URL', 'Blob', 'AudioWorkletNode'
   assert(20 * Math.log10((a6000 + 1e-9) / 0.25) < -40, '6000 Hz rejection < 40 dB: ' + a6000);
   assert(Math.abs(dcMean) < 1e-3, 'DC bin not zeroed: ' + dcMean);
 
-  // 4. exportFilteredAudioWav end-to-end: speed=0.5, denoise=0.8, eq boost at vol=100
-  const durSec = 0.5;
-  const bufLen = Math.floor(sr * durSec);
-  const chL = new Float32Array(bufLen);
-  const chR = new Float32Array(bufLen);
-  for (let i = 0; i < bufLen; i++) {
-    const val = 0.3 * Math.sin(2 * Math.PI * 1500 * i / sr) + 0.3 * Math.sin(2 * Math.PI * 300 * i / sr);
-    chL[i] = val;
-    chR[i] = val;
-  }
-  app.state.audioBuffer = {
-    sampleRate: sr,
-    duration: durSec,
-    length: bufLen,
-    numberOfChannels: 2,
-    getChannelData(c) { return c === 0 ? chL : chR; }
-  };
-  app.state.duration = durSec;
-  app.state.sampleRate = sr;
-  app.state.playbackSpeed = 0.5;
-  app.state.denoiseNorm = 0.8;
-  app.state.volumePercent = 100;
-  app.state.eqGains = [0, 3.0, 0, 0, 0, 0, 0, 0];
-  app.state.selection = null;
-  app.state.spectral_selection = null;
-
-  await app.exportFilteredAudioWav();
-  assert.strictEqual(offlineCtxRecords.length, 1);
-  const ctx1 = offlineCtxRecords[0];
-  const expectedOutFrames = Math.ceil(bufLen / 0.5);
-  assert.strictEqual(ctx1.length, expectedOutFrames + 8192);
-  assert.strictEqual(ctx1._src.playbackRate.value, 0.5);
-  assert(workletInstances.some((w) => w.name === 'spectral-denoiser'), 'Expected spectral-denoiser AudioWorkletNode');
-  assert(workletInstances.some((w) => w.name === 'wsola-pitch-compensator'), 'Expected wsola-pitch-compensator AudioWorkletNode');
-  assert.strictEqual(compressorInstances.length, 1, 'Expected DynamicsCompressorNode when EQ has positive boost');
-
-  const dl1 = downloads[downloads.length - 1];
-  assert(dl1.download.endsWith('_filtered.wav'));
-  const wavBlob1 = createdUrls.get(dl1.href);
-  const wavBytes1 = new Uint8Array(wavBlob1.parts[0]);
-  const dv1 = new DataView(wavBytes1.buffer);
-  assert.strictEqual(String.fromCharCode(...wavBytes1.slice(0, 4)), 'RIFF');
-  assert.strictEqual(String.fromCharCode(...wavBytes1.slice(8, 12)), 'WAVE');
-  assert.strictEqual(dv1.getUint32(40, true), expectedOutFrames * 4);
-
-  // 4b. Fallback when addModule fails (denoiseNorm=0.7, speed=0.5, trimOffset=0)
-  failAddModule = true;
-  workletInstances = [];
-  compressorInstances = [];
-  app.state.playbackSpeed = 0.5;
-  app.state.denoiseNorm = 0.7;
-  app.state.eqGains = [0, 0, 0, 0, 0, 0, 0, 0];
-  app.state.selection = null;
-  app.state.spectral_selection = null;
-
-  await app.exportFilteredAudioWav();
-  const dl2 = downloads[downloads.length - 1];
-  assert(dl2.download.endsWith('_filtered.wav'));
-  const wavBlob2 = createdUrls.get(dl2.href);
-  const wavBytes2 = new Uint8Array(wavBlob2.parts[0]);
-  const dv2 = new DataView(wavBytes2.buffer);
-  assert.strictEqual(dv2.getUint32(40, true), expectedOutFrames * 4);
-  assert.strictEqual(compressorInstances.length, 0, 'No limiter expected at 100% vol & 0dB EQ');
-  assert.strictEqual(workletInstances.length, 0, 'No AudioWorkletNode expected when addModule fails');
-
-  // 4c. state.spectral_selection ROI mask export isolation (t0=0.1..0.3, f0=800..3000)
-  app.state.playbackSpeed = 1.0;
-  app.state.denoiseNorm = 0.0;
-  app.state.spectral_selection = { t0: 0.1, t1: 0.3, f0: 800, f1: 3000 };
-
-  await app.exportFilteredAudioWav();
-  const dl3 = downloads[downloads.length - 1];
-  assert(dl3.download.endsWith('_bandpass.wav'));
-  const wavBlob3 = createdUrls.get(dl3.href);
-  const wavBytes3 = new Uint8Array(wavBlob3.parts[0]);
-  const dv3 = new DataView(wavBytes3.buffer);
-  const roiFrames = Math.ceil(0.3 * sr) - Math.floor(0.1 * sr);
-  assert.strictEqual(dv3.getUint32(40, true), roiFrames * 4);
-
-  const pcmSamples3 = new Float32Array(roiFrames);
-  for (let i = 0; i < roiFrames; i++) {
-    pcmSamples3[i] = dv3.getInt16(44 + i * 4, true) / 32768.0;
-  }
-  const mid3 = pcmSamples3.subarray(Math.floor(roiFrames * 0.2), Math.floor(roiFrames * 0.8));
-  const out1500 = goertzelAmp(mid3, sr, 1500);
-  const out300 = goertzelAmp(mid3, sr, 300);
-  assert(out1500 > 0.15, 'Expected 1500 Hz in ROI WAV: ' + out1500);
-  assert(out1500 > out300 * 30, 'Expected 300 Hz strongly attenuated in ROI WAV');
-
   // 5. ensureAudioGraph() / startPlayback() awaits audioCtx.resume() before capturing playbackStartCtxTime
+  app.state.audioBuffer = { sampleRate: sr, duration: 0.5, length: sr / 2, numberOfChannels: 1 };
+  app.state.duration = 0.5;
   app.state.selection = null;
   app.state.spectral_selection = null;
   app.state.playbackSpeed = 1.0;
@@ -571,7 +476,6 @@ const pitchWorkletBlock = extractBlock(/const PITCH_SHIFTER_WORKLET_CODE = `[\s\
 
 const fnBlocks = [
   extractFn('computeDenoiseFilterParams'),
-  extractFn('shouldEngageExportLimiter'),
   extractFn('getActiveSpectralSelection'),
   extractFn('applySpectralRoiMaskToChannels'),
   extractFn('clearSelection'),

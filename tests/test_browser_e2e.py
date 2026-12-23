@@ -7,6 +7,8 @@ import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import browser_harness  # noqa: E402
 import dope  # noqa: E402
 
 try:
@@ -58,15 +60,7 @@ class TestBrowserE2E(unittest.TestCase):
     def test_live_player_ui_and_playback(self):
         page_errors = []
         with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=[
-                    "--autoplay-policy=no-user-gesture-required",
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                ],
-            )
+            browser, close_browser = browser_harness.launch(p)
             page = browser.new_page(viewport={"width": 460, "height": 860})
             page.on("pageerror", lambda err: page_errors.append(str(err)))
 
@@ -77,6 +71,9 @@ class TestBrowserE2E(unittest.TestCase):
             )
 
             self.assertEqual(page.locator("#trackIndexBadge").inner_text().strip(), "1/2")
+            # The name appears as soon as loading starts; the rate badge appears once audio is ready
+            page.wait_for_selector("#badgeRate:not(.hidden)", timeout=10000)
+            page.wait_for_timeout(500)
 
             # Verify spectrogram canvas has non-zero dimensions and rendered pixels
             has_pixels = page.evaluate("""() => {
@@ -122,7 +119,7 @@ class TestBrowserE2E(unittest.TestCase):
             )
             self.assertEqual(page.locator("#trackIndexBadge").inner_text().strip(), "2/2")
 
-            browser.close()
+            close_browser()
 
         self.assertEqual(page_errors, [], msg=f"Uncaught page errors: {page_errors}")
 
