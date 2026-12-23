@@ -1254,7 +1254,6 @@
           <div class="flex-1 min-w-0 flex flex-col items-center h-full">
             <div id="faderDenoise" class="touch-lock relative flex-1 min-h-0 w-full flex items-center justify-center cursor-ns-resize" title="Vocal-Tract-Preserving Denoise (Preserves human speech, formants &amp; consonants while removing non-vocal noise; Double-click to turn OFF)">
               <div class="fader-track-plate absolute inset-y-0 w-[92%] flex items-center justify-center">
-              <div class="fader-track-plate absolute inset-y-0 w-[92%] flex items-center justify-center">
                 <div class="fader-slot w-1.5 h-[88%] rounded-full"></div>
               </div>
               <div id="thumbDenoiseWrap" class="absolute left-1/2 -translate-x-1/2 -translate-y-1/2 w-[96%] h-[36px] z-20 pointer-events-none flex items-center justify-center" style="top: 88%;">
@@ -1594,6 +1593,7 @@
 
       // Contrasting Human Speech & Whisper Overlay Colormap (Deep Purple -> Violet -> Magenta -> Electric Cyan)
       const SPEECH_LUT_RGB = new Uint8ClampedArray(256 * 3);
+      const SPEECH_ALPHA_LUT = new Float32Array(256);
       (function buildSpeechLUT() {
         const stops = [
           [0.00,  76,  29, 149],
@@ -1604,6 +1604,7 @@
         ];
         for (let i = 0; i < 256; i++) {
           const t = i / 255;
+          SPEECH_ALPHA_LUT[i] = t > 0.01 ? Math.min(0.96, 0.26 + Math.pow(t, 0.72) * 0.70) : 0;
           let s0 = stops[0], s1 = stops[stops.length - 1];
           for (let j = 0; j < stops.length - 1; j++) {
             if (t >= stops[j][0] && t <= stops[j + 1][0]) {
@@ -1625,6 +1626,28 @@
        *     spectral autocorrelation + parabolic F0 refinement, and smooth harmonic comb.
        * ========================================================================= */
       const SpeechHighlightDSP = (() => {
+        function quickselect(arr, k, left = 0, right = arr.length - 1) {
+          while (left < right) {
+            const pivot = arr[(left + right) >> 1];
+            let i = left;
+            let j = right;
+            while (i <= j) {
+              while (arr[i] < pivot) i++;
+              while (arr[j] > pivot) j--;
+              if (i <= j) {
+                const tmp = arr[i];
+                arr[i] = arr[j];
+                arr[j] = tmp;
+                i++;
+                j--;
+              }
+            }
+            if (j < k) left = i;
+            if (k < i) right = j;
+          }
+          return arr[k];
+        }
+
         function estimateNoiseFloor(dbMatrix, cols, bins, nyquistHz) {
           if (!dbMatrix || cols < 4 || bins < 8 || nyquistHz <= 250) return null;
           const hzPerBin = nyquistHz / bins;
@@ -1652,8 +1675,7 @@
             for (let i = 0; i < activeCols.length; i++) {
               colScratch[i] = dbMatrix[activeCols[i] * bins + k];
             }
-            colScratch.sort();
-            out[k] = colScratch[pctIdx];
+            out[k] = quickselect(colScratch, pctIdx, 0, activeCols.length - 1);
           }
           return out;
         }
@@ -1704,11 +1726,13 @@
             } else {
               for (let c = 0; c < cols; c++) colScratch[c] = dbMatrix[c * bins + k];
             }
-            colScratch.sort();
-            const lf = colScratch[pctLoIdx];
+            const lf = quickselect(colScratch, pctLoIdx, 0, sampleCount - 1);
             localFloorDb[k] = lf;
             if (k >= f250 && k <= f4000) {
-              spreadSum += Math.max(0, colScratch[pctHiIdx] - lf);
+              const hiVal = pctHiIdx > pctLoIdx
+                ? quickselect(colScratch, pctHiIdx, pctLoIdx, sampleCount - 1)
+                : lf;
+              spreadSum += Math.max(0, hiVal - lf);
               spreadCnt++;
             }
           }
@@ -1844,6 +1868,15 @@
               }
             }
 
+            // Guard against octave-doubling: prefer true fundamental F0 if corr(bestLag/2) is >= 85% of peak
+            if (bestCorr > 0.20) {
+              const halfLag = Math.round(bestLag * 0.5);
+              if (halfLag >= lagMin && corrCurve[halfLag] >= bestCorr * 0.85) {
+                bestLag = halfLag;
+                bestCorr = corrCurve[halfLag];
+              }
+            }
+
             // Parabolic interpolation around bestLag for sub-bin F0 precision
             let refinedLag = bestLag;
             if (bestLag > lagMin && bestLag < lagMax) {
@@ -1927,15 +1960,19 @@
             }
           }
 
-          // Step F: Temporal coherence pass
+          // Step F: Multi-tap temporal coherence pass (reduces speckle while preserving transients)
           for (let c = 0; c < cols; c++) {
             const base = c * bins;
-            const prevBase = Math.max(0, c - 1) * bins;
-            const nextBase = Math.min(cols - 1, c + 1) * bins;
+            const prev1 = Math.max(0, c - 1) * bins;
+            const next1 = Math.min(cols - 1, c + 1) * bins;
+            const prev2 = Math.max(0, c - 2) * bins;
+            const next2 = Math.min(cols - 1, c + 2) * bins;
             for (let k = bStart; k <= bEnd; k++) {
               const cur = rawMask[base + k];
               if (cur <= 0.01) continue;
-              const neighborAvg = 0.5 * (rawMask[prevBase + k] + rawMask[nextBase + k]);
+              const neighborAvg = cols > 4
+                ? (0.15 * rawMask[prev2 + k] + 0.35 * rawMask[prev1 + k] + 0.35 * rawMask[next1 + k] + 0.15 * rawMask[next2 + k])
+                : 0.5 * (rawMask[prev1 + k] + rawMask[next1 + k]);
               const temporalBoost = cols > 2 ? (0.42 + 0.58 * Math.min(1.0, neighborAvg * (1.35 + whisperParam * 0.65))) : 1.0;
               const finalVal = Math.max(0, Math.min(1, cur * temporalBoost));
               outMask[base + k] = (finalVal * 255) | 0;
@@ -2088,6 +2125,7 @@
       let cachedYFreq = null;
       let cachedYFreqLo = null;
       let cachedYFreqHi = null;
+      let cachedYKey = '';
       let cachedXLayerIdx = null;
       let cachedXBase0 = null;
       let cachedXBase1 = null;
@@ -3492,7 +3530,13 @@
         chMerger.connect(preFilterAnalyser);
 
         els.streamAudio.onended = () => {
-          if (!state.isStreamMode || !state.isPlaying || state.selection) return;
+          if (!state.isStreamMode || !state.isPlaying) return;
+          if (state.selection) {
+            state.currentTime = state.selection.t0;
+            els.streamAudio.currentTime = state.selection.t0;
+            els.streamAudio.play().catch(() => {});
+            return;
+          }
           if (state.playMode === 'RPT') {
             els.streamAudio.currentTime = 0;
             els.streamAudio.play().catch(() => {});
@@ -3728,16 +3772,6 @@
         }
         if (state.playMode === 'SHF') {
           if (state.playlist.length > 1) {
-            if (!state.usingLocalPlaylist &&
-                typeof state.playlist[state.playlistIndex]?.demoId !== 'number' &&
-                window.AndroidBridge &&
-                typeof window.AndroidBridge.loadTrackByIndex !== 'function' &&
-                typeof window.AndroidBridge.loadNextTrack === 'function') {
-              try {
-                window.AndroidBridge.loadNextTrack();
-                return;
-              } catch (_) {}
-            }
             const nextIdx = pickRandomTrackIndex();
             loadTrack(nextIdx, true, true);
           } else {
@@ -4164,6 +4198,7 @@
         state.streamFile = null;
         state.streamWavMeta = null;
         state.serverSpecUrl = null;
+        state.serverExportUrl = null;
       }
 
       function getOverviewNoiseFloor(bins, fftNyquist) {
@@ -4820,6 +4855,7 @@
           cachedYFreq = new Float32Array(h);
           cachedYFreqLo = new Float32Array(h);
           cachedYFreqHi = new Float32Array(h);
+          cachedYKey = '';
         }
         if (!cachedXLayerIdx || cachedXLayerIdx.length !== w) {
           cachedXLayerIdx = new Int8Array(w);
@@ -4836,48 +4872,58 @@
 
         const f0 = Math.max(20, state.viewF0);
         const f1 = Math.max(f0 + 20, state.viewF1);
-        const logRatio = Math.log(f1 / f0);
-        const hDenom = Math.max(1, h - 1);
-
         const yFreqLo = cachedYFreqLo;
         const yFreqHi = cachedYFreqHi;
-        for (let y = 0; y < h; y++) {
-          const normCenter = 1 - y / hDenom;
-          const normBot = Math.max(0, 1 - (y + 0.5) / hDenom);
-          const normTop = Math.min(1, 1 - (y - 0.5) / hDenom);
-          cachedYFreq[y] = f0 * Math.exp(normCenter * logRatio);
-          yFreqLo[y]     = f0 * Math.exp(normBot * logRatio);
-          yFreqHi[y]     = f0 * Math.exp(normTop * logRatio);
+        const yKey = `${h}:${f0.toFixed(3)}:${f1.toFixed(3)}`;
+        if (cachedYKey !== yKey) {
+          const logRatio = Math.log(f1 / f0);
+          const hDenom = Math.max(1, h - 1);
+          for (let y = 0; y < h; y++) {
+            const normCenter = 1 - y / hDenom;
+            const normBot = Math.max(0, 1 - (y + 0.5) / hDenom);
+            const normTop = Math.min(1, 1 - (y - 0.5) / hDenom);
+            cachedYFreq[y] = f0 * Math.exp(normCenter * logRatio);
+            yFreqLo[y]     = f0 * Math.exp(normBot * logRatio);
+            yFreqHi[y]     = f0 * Math.exp(normTop * logRatio);
+          }
+          cachedYKey = yKey;
         }
 
         const viewT0 = state.viewT0;
         const viewSpan = Math.max(1e-5, state.viewT1 - viewT0);
         const layerMeta = layers.map((lay) => {
-          const b0Arr = new Uint16Array(h);
-          const b1Arr = new Uint16Array(h);
-          const bLoArr = new Uint16Array(h);
-          const bHiArr = new Uint16Array(h);
-          const yfArr = new Float32Array(h);
-          const binScale = lay.bins / Math.max(1, lay.fftNyquist || state.fftNyquist);
-          const maxBin = lay.bins - 1;
-          for (let y = 0; y < h; y++) {
-            const bf = cachedYFreq[y] * binScale;
-            const b0 = Math.min(maxBin, Math.max(0, Math.floor(bf)));
-            b0Arr[y] = b0;
-            b1Arr[y] = Math.min(maxBin, b0 + 1);
-            yfArr[y] = bf - b0;
-            const lo = Math.min(maxBin, Math.max(0, Math.floor(yFreqLo[y] * binScale)));
-            const hi = Math.min(maxBin, Math.max(lo, Math.ceil(yFreqHi[y] * binScale)));
-            bLoArr[y] = lo;
-            bHiArr[y] = hi;
+          const layNyq = Math.max(1, lay.fftNyquist || state.fftNyquist);
+          const layYKey = `${yKey}:${lay.bins}:${layNyq.toFixed(1)}`;
+          let yCache = lay._yMapCache;
+          if (!yCache || yCache.key !== layYKey) {
+            const b0Arr = new Uint16Array(h);
+            const b1Arr = new Uint16Array(h);
+            const bLoArr = new Uint16Array(h);
+            const bHiArr = new Uint16Array(h);
+            const yfArr = new Float32Array(h);
+            const binScale = lay.bins / layNyq;
+            const maxBin = lay.bins - 1;
+            for (let y = 0; y < h; y++) {
+              const bf = cachedYFreq[y] * binScale;
+              const b0 = Math.min(maxBin, Math.max(0, Math.floor(bf)));
+              b0Arr[y] = b0;
+              b1Arr[y] = Math.min(maxBin, b0 + 1);
+              yfArr[y] = bf - b0;
+              const lo = Math.min(maxBin, Math.max(0, Math.floor(yFreqLo[y] * binScale)));
+              const hi = Math.min(maxBin, Math.max(lo, Math.ceil(yFreqHi[y] * binScale)));
+              bLoArr[y] = lo;
+              bHiArr[y] = hi;
+            }
+            yCache = { key: layYKey, b0Arr, b1Arr, bLoArr, bHiArr, yfArr };
+            lay._yMapCache = yCache;
           }
           return {
             lay,
-            b0Arr,
-            b1Arr,
-            bLoArr,
-            bHiArr,
-            yfArr,
+            b0Arr: yCache.b0Arr,
+            b1Arr: yCache.b1Arr,
+            bLoArr: yCache.bLoArr,
+            bHiArr: yCache.bHiArr,
+            yfArr: yCache.yfArr,
             span: Math.max(1e-5, lay.t1 - lay.t0)
           };
         });
@@ -5000,31 +5046,36 @@
               }
               const glowAmt = state.formantGlow;
               if (sm > 3 || glowAmt > 0.02) {
-                const mNorm = Math.min(1, sm / 255);
-                const sLutIdx = Math.min(255, Math.max(0, (mNorm * 255) | 0)) * 3;
-                const alpha = mNorm > 0.01 ? Math.min(0.96, 0.26 + Math.pow(mNorm, 0.72) * 0.70) : 0;
-                const invAlpha = 1 - alpha;
-                rOut = rOut * invAlpha + SPEECH_LUT_RGB[sLutIdx] * alpha;
-                gOut = gOut * invAlpha + SPEECH_LUT_RGB[sLutIdx + 1] * alpha;
-                bOut = bOut * invAlpha + SPEECH_LUT_RGB[sLutIdx + 2] * alpha;
+                const sLutIdx = Math.min(255, Math.max(0, sm | 0));
+                const alpha = sm > 3 ? SPEECH_ALPHA_LUT[sLutIdx] : 0;
+                if (alpha > 0) {
+                  const invAlpha = 1 - alpha;
+                  const rgbIdx = sLutIdx * 3;
+                  rOut = rOut * invAlpha + SPEECH_LUT_RGB[rgbIdx] * alpha;
+                  gOut = gOut * invAlpha + SPEECH_LUT_RGB[rgbIdx + 1] * alpha;
+                  bOut = bOut * invAlpha + SPEECH_LUT_RGB[rgbIdx + 2] * alpha;
+                }
 
                 if (glowAmt > 0.02) {
+                  const bins = lay.bins;
                   const bUp = Math.min(bins - 1, bHi + 2);
                   const bDn = Math.max(0, bLo - 2);
-                  const cPrev = Math.max(0, c0 - 1) * bins;
-                  const cNext = Math.min(lay.filledCols - 1, c0 + 1) * bins;
-                  const haloRaw = (
-                    sMask[base0 + bUp] * 0.30 +
-                    sMask[base0 + bDn] * 0.30 +
-                    sMask[cPrev + b0]  * 0.20 +
-                    sMask[cNext + b0]  * 0.20
-                  ) / 255;
-                  const glowBoost = Math.max(mNorm * 0.85, haloRaw) * glowAmt;
-                  if (glowBoost > 0.015) {
-                    const gSq = glowBoost * glowBoost;
-                    rOut = Math.min(255, rOut + 150 * glowBoost + 75 * gSq);
-                    gOut = Math.min(255, gOut + 115 * glowBoost + 125 * gSq);
-                    bOut = Math.min(255, bOut + 225 * glowBoost + 30 * gSq);
+                  const cPrev = Math.max(0, base0 - bins);
+                  const cNext = Math.min((lay.filledCols - 1) * bins, base0 + bins);
+                  const sUp = sMask[base0 + bUp];
+                  const sDn = sMask[base0 + bDn];
+                  const sPr = sMask[cPrev + b0];
+                  const sNx = sMask[cNext + b0];
+                  if (sm > 1 || sUp > 2 || sDn > 2 || sPr > 2 || sNx > 2) {
+                    const mNorm = Math.min(1, sm / 255);
+                    const haloRaw = (sUp * 0.30 + sDn * 0.30 + sPr * 0.20 + sNx * 0.20) / 255;
+                    const glowBoost = Math.max(mNorm * 0.85, haloRaw) * glowAmt;
+                    if (glowBoost > 0.015) {
+                      const gSq = glowBoost * glowBoost;
+                      rOut = Math.min(255, rOut + 150 * glowBoost + 75 * gSq);
+                      gOut = Math.min(255, gOut + 115 * glowBoost + 125 * gSq);
+                      bOut = Math.min(255, bOut + 225 * glowBoost + 30 * gSq);
+                    }
                   }
                 }
               }

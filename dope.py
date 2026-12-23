@@ -741,8 +741,10 @@ def prepare_server_spectrogram_stream(
                                 t_col = t0 + ((c + (p + 0.5) / passes) / cols) * t_span
                                 center = int(t_col * sr)
                                 start_frame = max(0, min(max(0, total_frames - n), center - half))
-                                f.seek(data_off + start_frame * bpf)
-                                raw = f.read(n * bpf)
+                                seek_pos = data_off + start_frame * bpf
+                                max_read = max(0, (data_off + data_sz) - seek_pos)
+                                f.seek(seek_pos)
+                                raw = f.read(min(n * bpf, max_read))
                                 mono = _decode_pcm_bytes_to_mono(
                                     raw,
                                     wav["channels"],
@@ -773,8 +775,10 @@ def prepare_server_spectrogram_stream(
                         t_col = t0 + ((c + (p + 0.5) / passes) / cols) * t_span
                         center = int(t_col * sr)
                         start_frame = max(0, min(max(0, total_frames - n), center - half))
-                        f.seek(data_off + start_frame * bpf)
-                        raw = f.read(n * bpf)
+                        seek_pos = data_off + start_frame * bpf
+                        max_read = max(0, (data_off + data_sz) - seek_pos)
+                        f.seek(seek_pos)
+                        raw = f.read(min(n * bpf, max_read))
                         mono = _decode_pcm_bytes_to_mono(
                             raw,
                             wav["channels"],
