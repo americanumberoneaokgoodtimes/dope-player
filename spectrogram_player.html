@@ -4447,27 +4447,37 @@
         return { roi, t0, t1 };
       }
 
-      function exportName(kind, t0, t1) {
-        const stem = (state.sourceName || state.filename || 'audio').replace(/\.[^.]+$/, '').toLowerCase();
+      /* What is being exported, fixed when the button is pressed: loading another
+         track during a long render must not change the audio or its record */
+      function exportSource() {
+        return {
+          name: state.sourceName, file: state.sourceFile, wavSource: state.wavSource,
+          sampleRate: state.sourceSampleRate, channels: state.channels, audioBuffer: state.audioBuffer,
+          exportUrl: state.serverExportUrl, hashUrl: state.serverHashUrl
+        };
+      }
+
+      function exportName(source, kind, t0, t1) {
+        const stem = (source.name || 'audio').replace(/\.[^.]+$/, '').toLowerCase();
         return `${stem}_${kind}_${t0.toFixed(3)}-${t1.toFixed(3)}s.wav`;
       }
 
-      async function saveSidecar(wavName, kind, t0, t1, processing) {
+      async function saveSidecar(from, wavName, kind, t0, t1, processing) {
         const source = {
-          name: state.sourceName,
-          size: state.sourceFile?.size ?? state.wavSource?.size ?? null,
+          name: from.name,
+          size: from.file?.size ?? from.wavSource?.size ?? null,
           sha256: null,
-          sample_rate: state.sourceSampleRate,
-          channels: state.channels
+          sample_rate: from.sampleRate,
+          channels: from.channels
         };
         try {
-          if (state.sourceFile) {
-            source.sha256 = await sha256OfBlob(state.sourceFile);
-          } else if (state.serverHashUrl) {
-            const resp = await fetch(state.serverHashUrl);
+          if (from.file) {
+            source.sha256 = await sha256OfBlob(from.file);
+          } else if (from.hashUrl) {
+            const resp = await fetch(from.hashUrl);
             if (resp.ok) Object.assign(source, await resp.json());
-          } else if (state.wavSource) {
-            source.sha256 = await sha256OfBlob(state.wavSource);
+          } else if (from.wavSource) {
+            source.sha256 = await sha256OfBlob(from.wavSource);
           }
         } catch (err) {
           console.warn('Source hash failed:', err);
@@ -4492,18 +4502,19 @@
           showToast('Load a file first');
           return;
         }
-        const name = exportName('original', t0, t1);
+        const source = exportSource();
+        const name = exportName(source, 'original', t0, t1);
         try {
-          const slice = state.wavSource ? await originalWavSlice(state.wavSource, t0, t1) : null;
+          const slice = source.wavSource ? await originalWavSlice(source.wavSource, t0, t1) : null;
           if (slice) {
             saveBlob(slice, name);
-          } else if (state.serverExportUrl) {
-            saveUrl(withQuery(state.serverExportUrl, `mode=original&t0=${t0.toFixed(6)}&t1=${t1.toFixed(6)}`), name);
+          } else if (source.exportUrl) {
+            saveUrl(withQuery(source.exportUrl, `mode=original&t0=${t0.toFixed(6)}&t1=${t1.toFixed(6)}`), name);
           } else {
             showToast('Original excerpt needs a WAV or AIFF source, or the server. Your source file is unchanged.');
             return;
           }
-          await saveSidecar(name, 'original', t0, t1, null);
+          await saveSidecar(source, name, 'original', t0, t1, null);
           showToast('Exported original audio');
         } catch (err) {
           console.error('Original export failed:', err);
@@ -4512,8 +4523,8 @@
       }
 
       /* Source samples for [t0, t1] at source rate, or null if too large or unavailable */
-      async function loadExportSegment(t0, t1) {
-        const buf = state.audioBuffer;
+      async function loadExportSegment(source, t0, t1) {
+        const buf = source.audioBuffer;
         if (buf) {
           const sr = buf.sampleRate;
           const a = Math.max(0, Math.round(t0 * sr));
@@ -4522,11 +4533,11 @@
           for (let c = 0; c < buf.numberOfChannels; c++) channels.push(new Float32Array(buf.getChannelData(c).subarray(a, b)));
           return { channels, sr };
         }
-        const sr = state.sourceSampleRate || state.sampleRate;
-        if ((t1 - t0) * sr * (state.channels || 2) * 4 > MAX_DECODED_BYTES) return null;
-        let blob = state.wavSource ? await originalWavSlice(state.wavSource, t0, t1) : null;
-        if (!blob && state.serverExportUrl) {
-          const resp = await fetch(withQuery(state.serverExportUrl, `mode=original&t0=${t0.toFixed(6)}&t1=${t1.toFixed(6)}`));
+        const sr = source.sampleRate || state.sampleRate;
+        if ((t1 - t0) * sr * (source.channels || 2) * 4 > MAX_DECODED_BYTES) return null;
+        let blob = source.wavSource ? await originalWavSlice(source.wavSource, t0, t1) : null;
+        if (!blob && source.exportUrl) {
+          const resp = await fetch(withQuery(source.exportUrl, `mode=original&t0=${t0.toFixed(6)}&t1=${t1.toFixed(6)}`));
           if (!resp.ok) throw new Error(await readSafeHttpErrorDetail(resp));
           blob = await resp.blob();
         }
@@ -4627,7 +4638,7 @@
           for (const [type, freq] of [['highpass', fLow], ['highpass', fLow], ['lowpass', fHigh], ['lowpass', fHigh]]) biquad(type, freq, 0.7071);
         }
         EQ_BANDS.forEach((b, i) => {
-          if (state.eqGains[i]) biquad(b.type, b.freq, b.Q, state.eqGains[i]);
+          if (processing.eq_db[i]) biquad(b.type, b.freq, b.Q, processing.eq_db[i]);
         });
         const { windCutoffHz, hissShelfFreqHz, hissGainDb } = computeDenoiseFilterParams(d);
         if (wantDenoise) biquad('highpass', windCutoffHz, 0.7071);
@@ -4701,13 +4712,14 @@
           volume_percent_applied: els.chkExportVol.checked ? Math.min(300, state.volumePercent) : 100,
           output: '24-bit PCM stereo'
         };
-        const name = exportName('processed', t0, t1);
+        const source = exportSource();
+        const name = exportName(source, 'processed', t0, t1);
         try {
           showToast('Rendering processed WAV...');
-          const segment = await loadExportSegment(t0, t1);
+          const segment = await loadExportSegment(source, t0, t1);
           if (segment) {
             saveBlob(await renderProcessedSegment(segment, roi, processing), name);
-          } else if (state.serverExportUrl) {
+          } else if (source.exportUrl) {
             const params = new URLSearchParams({
               t0: t0.toFixed(6), t1: t1.toFixed(6),
               f0: roi ? roi.f0.toFixed(1) : '0', f1: roi ? roi.f1.toFixed(1) : '0',
@@ -4715,7 +4727,7 @@
               vol: String(processing.volume_percent_applied), denoise: processing.denoise.toFixed(3),
               eq: processing.eq_db.map((g) => (Number(g) || 0).toFixed(1)).join(',')
             });
-            const resp = await fetch(withQuery(state.serverExportUrl, params.toString()));
+            const resp = await fetch(withQuery(source.exportUrl, params.toString()));
             if (!resp.ok) throw new Error(await readSafeHttpErrorDetail(resp));
             processing.renderer = 'server ffmpeg (long selection): band filter 48 dB/oct';
             saveBlob(await resp.blob(), name);
@@ -4723,7 +4735,7 @@
             showToast('Cannot process this range here: select a shorter one, or open a WAV/AIFF file or use the server.');
             return;
           }
-          await saveSidecar(name, 'processed', t0, t1, processing);
+          await saveSidecar(source, name, 'processed', t0, t1, processing);
           showToast('Exported processed WAV');
         } catch (err) {
           console.error('Processed export failed:', err);

@@ -1,5 +1,6 @@
 """Multi-channel recorders: any channel can be isolated. Also files over 4 GB."""
 
+import hashlib
 import json
 import struct
 import subprocess
@@ -49,6 +50,19 @@ class TestServerChannels(unittest.TestCase):
             for path in paths:
                 self.assertGreater(self.peak(path, "CH3"), -20, path.name)
                 self.assertLess(self.peak(path, "CH4"), -100, path.name)
+
+    @unittest.skipIf(not dope.FFMPEG_BIN, "ffmpeg unavailable")
+    def test_audio_that_ends_early_is_not_sent_as_silence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "a.wav"
+            wav.write_bytes(wav_bytes(tone(1000, 8000, 2), 8000))
+            flac = Path(tmp) / "a.flac"
+            subprocess.run([dope.FFMPEG_BIN, "-v", "error", "-i", str(wav), str(flac)], check=True)
+            info = dict(dope.probe_audio_info(flac), duration=4.0)  # an overestimate, as VBR headers give
+            cols, bins, _, _, _, chunks = dope.prepare_server_spectrogram_stream(flac, 0.0, 4.0, 64, info)
+            sent = len(b"".join(chunks)) // bins
+            self.assertGreaterEqual(sent, cols // 2 - 1)
+            self.assertLessEqual(sent, cols // 2 + 3)  # the analysis window reaches just past the end
 
     def test_a_channel_the_file_does_not_have_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -178,6 +192,32 @@ class TestBrowserChannels(TestPlayer):
         # the browser's own downmix would put channel 3 on the left only
         width = self.page.evaluate("parseFloat(document.getElementById('meterRFill').style.width)")
         self.assertGreater(width, 10, "channel 3 is missing from the L+R mix")
+
+    def test_switching_track_during_an_export_keeps_the_record_of_the_exported_file(self):
+        first, second = wav_bytes(tone(1000, 8000, 3), 8000), wav_bytes(tone(400, 8000, 2), 8000)
+        for button, kind in (("btnExportOrig", "original"), ("btnExportWav", "processed")):
+            self.open()
+            self.load(self.file("first.wav", first))
+            got = []
+            self.page.on("download", got.append)
+            self.page.keyboard.press("KeyE")
+            self.page.evaluate(
+                """([button, other]) => {
+                  document.getElementById(button).click();
+                  window.PlayerAPI.loadExternalTrack(new Blob([new Uint8Array(other)]), 'second.wav', false);
+                }""",
+                [button, list(second)],
+            )
+            for _ in range(300):
+                if len(got) >= 2:
+                    break
+                self.page.wait_for_timeout(100)
+            names = sorted(d.suggested_filename for d in got)
+            self.assertEqual(len(names), 2, names)
+            self.assertTrue(all(n.startswith(f"first_{kind}_0.000-3.000s") for n in names), names)
+            sidecar = json.loads(Path(next(d for d in got if d.suggested_filename.endswith(".json")).path()).read_text())
+            self.assertEqual(sidecar["source"]["name"], "first.wav", kind)
+            self.assertEqual(sidecar["source"]["sha256"], hashlib.sha256(first).hexdigest(), kind)
 
     def test_truncated_local_file_is_flagged(self):
         self.open()

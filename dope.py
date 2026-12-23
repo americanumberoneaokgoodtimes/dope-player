@@ -922,8 +922,9 @@ def prepare_server_spectrogram_stream(
                     error_out["stderr"] = source.failed
                     print(f"[WARN] spectrogram stopped early ({file_path.name}): {source.failed}")
                     break
-                # A clean end of stream before the estimated duration is true silence-free padding
-                batch.extend(row if row is not None else bytes(bins))
+                if row is None:
+                    break  # the audio ended before the estimated duration: no data, not silence
+                batch.extend(row)
                 if len(batch) >= 4 * bins:
                     yield bytes(batch)
                     batch.clear()

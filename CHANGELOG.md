@@ -31,4 +31,6 @@
 - Added `README.md`, `tools/build_assets.py`, browser tests on a real Chromium.
 - Channels 3 and up of multi-channel files can be isolated; L+R is an equal mix of all channels.
 - WAV files past 4 GB without RF64 are now read and played to their full length (server and local); truncated local files are flagged.
+- An export records and reads the file that was loaded when the button was pressed, even if another track is loaded while it runs.
+- Audio that ends before its estimated duration is shown as NO DATA, not silence.
 - Spectrogram recompute repaints a few times a second instead of after every work slice (15 s to 5 s or less on the test phone).
