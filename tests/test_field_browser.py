@@ -239,6 +239,23 @@ class TestPlayer(unittest.TestCase):
         self.assertEqual(sidecar["source"]["sha256"], hashlib.sha256(blob).hexdigest())
         self.assertEqual(sidecar["source"]["name"], "src.wav")
 
+    def test_demo_audio_is_marked_synthetic_in_what_is_saved(self):
+        self.open(
+            "window.drawn = []; const draw = CanvasRenderingContext2D.prototype.fillText;"
+            "CanvasRenderingContext2D.prototype.fillText = function (t, ...a) { window.drawn.push(String(t));"
+            " return draw.call(this, t, ...a); };"
+        )
+        self.page.evaluate("document.getElementById('btnLoadDemo').click()")
+        self.page.wait_for_selector("#badgeRate:not(.hidden)")
+        _, sidecar = self.download("#btnExportWav")
+        self.assertTrue(sidecar["source"]["synthetic"])
+        self.page.evaluate("document.getElementById('btnExportPng').click()")
+        self.assertIn("SYNTHETIC DEMO", self.page.evaluate("window.drawn.join('|')"))
+        # a real file afterwards is not marked
+        self.load(self.file("real.wav", wav_bytes(tone(440, 8000, 1), 8000)))
+        _, sidecar = self.download("#btnExportOrig")
+        self.assertNotIn("synthetic", sidecar["source"])
+
     def test_processed_export_keeps_level_rate_and_timing(self):
         samples = [0.0] * 48000
         samples[24000] = 0.5

@@ -34,4 +34,6 @@
 - An export records and reads the file that was loaded when the button was pressed, even if another track is loaded while it runs.
 - Audio that ends before its estimated duration is shown as NO DATA, not silence.
 - CLOCK DELAY control in the EQ panel lines the clock and playhead up with speaker or Bluetooth output.
+- Large streamed files are drawn with the isolated channel from the first view; before, the picture could show the L+R mix (or nothing, for L-R on a mono file) under another channel's label.
+- Exports made from the built-in demo audio say so: `"synthetic": true` in the JSON record and SYNTHETIC DEMO on the PNG.
 - Spectrogram recompute repaints a few times a second instead of after every work slice (15 s to 5 s or less on the test phone).

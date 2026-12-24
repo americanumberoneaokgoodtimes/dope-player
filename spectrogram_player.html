@@ -1857,6 +1857,7 @@
         specFetchController: null,
         trackFetchController: null,
         sourceName: '',
+        synthetic: false, /* built-in demo audio, marked in everything saved from it */
         sourceFile: null,
         wavSource: null,
         sourceSampleRate: 48000,
@@ -3917,7 +3918,7 @@
           specDbCache: null, speechMaskCache: null, specFilledCols: 0, prevSpecLayer: null,
           overviewSpecLayer: null, selection: null, spectral_selection: null, draftRect: null,
           currentTime: 0, duration: 1, viewT0: 0, viewT1: 1, noDataRange: null,
-          wavSource: null, sourceFile: null, sourceName: '', filename: '', channels: 0
+          wavSource: null, sourceFile: null, sourceName: '', filename: '', channels: 0, synthetic: false
         });
         els.filenameDisplay.textContent = name ? name.toUpperCase() : 'NO FILE LOADED';
         specCtx.fillStyle = '#04070b';
@@ -3935,6 +3936,7 @@
 
       function setSource(info) {
         state.sourceName = info.name;
+        state.synthetic = Boolean(info.synthetic);
         state.sourceFile = info.file || null;
         state.wavSource = info.wavBlob || null;
         state.sourceSampleRate = info.sr || state.sampleRate;
@@ -3968,6 +3970,7 @@
         const info = { wavBlob: isWav ? sourceWav : null, sr: head.sr, channels: head.channels, warnings: meta?.warnings };
         const stream = async () => {
           const url = URL.createObjectURL(playable);
+          state.channels = head.channels; /* the first spectrogram must use the channel that will be heard */
           await activateStreamTrack(url, name, autoplay, { isObjectUrl: true, fileObj: playable, size: playable.size }, token);
           return token === state.loadToken ? info : null;
         };
@@ -4008,7 +4011,7 @@
           state.loadToken++;
           clearLoadedAudio(entry.name);
           applyLoadedBuffer(synthesizeDemoTrack(entry.demoId), entry.name, autoplay);
-          setSource({ name: entry.name });
+          setSource({ name: entry.name, synthetic: true });
           setDataNotice('DEMO: synthetic audio');
           return;
         }
@@ -4099,6 +4102,7 @@
             const decodedBytes = probe ? probe.duration * probe.sample_rate * probe.channels * 4 : 0;
             if (options.size > STREAM_THRESHOLD_BYTES || options.forceStream || decodedBytes > MAX_DECODED_BYTES) {
               const url = /\.aiff?$/i.test(displayName) ? withQuery(source, 'as=wav') : source;
+              state.channels = probe?.channels || 0;
               await activateStreamTrack(url, displayName, autoplay, options, token);
               if (token === state.loadToken) {
                 setSource({ ...server, sr: probe?.sample_rate, channels: probe?.channels });
@@ -4461,7 +4465,7 @@
         return {
           name: state.sourceName, file: state.sourceFile, wavSource: state.wavSource,
           sampleRate: state.sourceSampleRate, channels: state.channels, audioBuffer: state.audioBuffer,
-          exportUrl: state.serverExportUrl, hashUrl: state.serverHashUrl
+          exportUrl: state.serverExportUrl, hashUrl: state.serverHashUrl, synthetic: state.synthetic
         };
       }
 
@@ -4476,7 +4480,8 @@
           size: from.file?.size ?? from.wavSource?.size ?? null,
           sha256: null,
           sample_rate: from.sampleRate,
-          channels: from.channels
+          channels: from.channels,
+          ...(from.synthetic && { synthetic: true })
         };
         try {
           if (from.file) {
@@ -6848,7 +6853,7 @@
         ctx.fillRect(6, h - 34, w - 12, 28);
         ctx.font = 'bold 10px "Share Tech Mono", monospace';
         ctx.fillStyle = '#a5f3fc';
-        const stamp = `${state.filename} · ${formatTimecode(state.viewT0)}–${formatTimecode(state.viewT1)} · ${formatFreq(state.viewF0)}–${formatFreq(state.viewF1)}Hz`;
+        const stamp = `${state.synthetic ? 'SYNTHETIC DEMO · ' : ''}${state.filename} · ${formatTimecode(state.viewT0)}–${formatTimecode(state.viewT1)} · ${formatFreq(state.viewF0)}–${formatFreq(state.viewF1)}Hz`;
         const floor = Math.round(-20 - state.depthNorm * 144);
         const settings = `${formatRate(state.sourceSampleRate, state.channels, state.resampled)} · CH:${currentChannelMode()} · FFT ${activeFftSize} · floor ${floor}dB${state.starActive ? ' · voice mask (heuristic)' : ''} · ${new Date().toISOString()}`;
         ctx.fillText(stamp, 10, h - 22, w - 20);

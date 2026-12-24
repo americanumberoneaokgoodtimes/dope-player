@@ -38,7 +38,7 @@
 
 ## Remediation status (2026-12-23)
 
-Implemented and passing 77 automated tests, including a real headless Chromium. The task checkboxes below are left as written; this table is the current state.
+Implemented and passing 81 automated tests, including a real headless Chromium. The task checkboxes below are left as written; this table is the current state.
 
 | Tasks | State |
 |-------|-------|

@@ -193,6 +193,37 @@ class TestBrowserChannels(TestPlayer):
         width = self.page.evaluate("parseFloat(document.getElementById('meterRFill').style.width)")
         self.assertGreater(width, 10, "channel 3 is missing from the L+R mix")
 
+    def test_streamed_file_is_drawn_with_the_channel_that_is_heard(self):
+        self.open()
+        self.load(self.file("quad.wav", four_channel_wav(48000)))
+        for _ in range(8):
+            if self.text("#badgeChannel") == "CH:4":
+                break
+            self.page.keyboard.press("KeyM")
+        self.assertEqual(self.text("#badgeChannel"), "CH:4")
+        # over the streaming threshold; channel 4 is silent, channel 3 carries a tone
+        second = four_channel_wav(48000, 1)[44:]
+        path = self.root / "quad_next.wav"
+        head = bytearray(four_channel_wav(48000, 1)[:44])
+        head[4:8] = struct.pack("<I", 36 + len(second) * 280)
+        head[40:44] = struct.pack("<I", len(second) * 280)
+        with path.open("wb") as f:
+            f.write(head)
+            for _ in range(280):
+                f.write(second)
+        self.page.set_default_timeout(90000)
+        _pick(self, path)
+        self.page.wait_for_function(
+            "() => document.getElementById('filenameDisplay').textContent.trim() === 'QUAD_NEXT.WAV'"
+        )
+        self.page.wait_for_selector("#badgeRate:not(.hidden)")
+        self.page.wait_for_function(
+            "() => document.getElementById('specLoadBar').style.width === '0%'", timeout=90000
+        )
+        self.page.wait_for_timeout(1000)
+        self.assertEqual(self.text("#badgeChannel"), "CH:4")
+        self.assertEqual(self.brightest_column_x(), -1, "another channel is drawn under the CH:4 label")
+
     def test_switching_track_during_an_export_keeps_the_record_of_the_exported_file(self):
         first, second = wav_bytes(tone(1000, 8000, 3), 8000), wav_bytes(tone(400, 8000, 2), 8000)
         for button, kind in (("btnExportOrig", "original"), ("btnExportWav", "processed")):
