@@ -199,6 +199,25 @@ class TestPlayer(unittest.TestCase):
         missing = [t for t, n in zip(starts, bright) if n == 0]
         self.assertEqual(missing, [], "bursts not drawn")
 
+    def test_long_file_shows_a_labelled_preview_until_the_scan_is_complete(self):
+        self.open()
+        self.page.evaluate(
+            """() => {
+              window.scanLabels = [];
+              const badge = document.getElementById('badgeScan');
+              if (!badge) return;
+              new MutationObserver(() => {
+                if (!badge.classList.contains('hidden')) window.scanLabels.push(badge.textContent.trim());
+              }).observe(badge, { attributes: true });
+            }"""
+        )
+        self.load(self.file("long8.wav", wav_bytes(tone(1000, 8000, 600), 8000)))
+        self.page.wait_for_function(
+            "() => document.getElementById('specLoadBar').style.width === '0%'", timeout=60000
+        )
+        self.assertTrue(any("PREVIEW" in t for t in self.page.evaluate("window.scanLabels")), "no preview label")
+        self.assertTrue(self.page.locator("#badgeScan").is_hidden(), "label left on after the full scan")
+
     # -- formats -------------------------------------------------------------
     def test_aiff_loads_and_plays(self):
         self.open()
