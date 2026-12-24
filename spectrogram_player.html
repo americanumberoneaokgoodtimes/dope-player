@@ -4209,88 +4209,6 @@
         return Math.max(48, Math.min(900, canvasCols, Math.round(canvasCols * preset.colScale)));
       }
 
-      function computeViewportFFTs(canvasCols) {
-        if (!state.monoSamples || canvasCols < 2) return;
-        const myToken = ++state.inMemRenderToken;
-        const samples = state.monoSamples;
-        const sr = state.sampleRate;
-        const t0 = state.viewT0;
-        const t1 = state.viewT1;
-        const cols = layerColumns(canvasCols);
-        const n = activeFftSize;
-        const cache = beginLayer(cols, t0, t1, sr);
-        state.fftDirty = false;
-        setSpecLoadProgress(0.12);
-
-        let preview = needsPreview(cols, t0, t1, sr);
-        setSpecPreview(preview);
-        let c = 0;
-        let pos = -1;
-        let span = null;
-        let lastPaintMs = performance.now();
-        const runSlice = () => {
-          if (myToken !== state.inMemRenderToken || state.monoSamples !== samples || n !== activeFftSize) return;
-          const sliceStart = performance.now();
-          let frames = 0;
-          while (c < cols) {
-            if (preview) {
-              for (const start of previewStarts(columnSpan(c, cols, t0, Math.max(0.005, t1 - t0), sr))) {
-                peakFrameInto(samples, start, cache, c * activeFftBins);
-              }
-              frames += PREVIEW_FRAMES - 1;
-              if (++c === cols) {
-                /* show the rough picture now, then refine the same columns */
-                preview = false;
-                c = 0;
-                state.specFilledCols = cols;
-                state.speechDirty = true;
-                state.colorDirty = true;
-                paintSpectrogramFromCache();
-                lastPaintMs = performance.now();
-                requestAnimationFrame(runSlice);
-                return;
-              }
-            } else {
-              if (pos < 0) {
-                span = columnSpan(c, cols, t0, Math.max(0.005, t1 - t0), sr);
-                pos = span[0];
-              }
-              const last = pos + n >= span[1];
-              peakFrameInto(samples, last ? span[1] - n : pos, cache, c * activeFftBins);
-              if (last) {
-                c++;
-                pos = -1;
-              } else {
-                pos += n >> 1;
-              }
-            }
-            if ((++frames & 7) === 0 && c < cols && performance.now() - sliceStart > 14) {
-              if (!state.specPreview) state.specFilledCols = c; /* refined columns stay visible */
-              else if (preview) state.specFilledCols = c;
-              setSpecLoadProgress(c / cols);
-              /* a full repaint costs far more than a slice on a phone: show progress a few times a second */
-              const nowMs = performance.now();
-              if (nowMs - lastPaintMs >= 400) {
-                state.speechDirty = true;
-                state.colorDirty = true;
-                paintSpectrogramFromCache();
-                lastPaintMs = performance.now();
-              }
-              requestAnimationFrame(runSlice);
-              return;
-            }
-          }
-          state.specFilledCols = cols;
-          state.speechDirty = true;
-          setSpecPreview(false);
-          archiveCurrentSpecLayer();
-          state.colorDirty = true;
-          paintSpectrogramFromCache();
-          setSpecLoadProgress(1);
-        };
-        runSlice();
-      }
-
       function wavToMono(arrayBuf, wav, mode) {
         const dv = new DataView(arrayBuf);
         const bps = wav.bitsPerSample >> 3;
@@ -4323,75 +4241,211 @@
         return out;
       }
 
-      async function computeLocalWavViewportFFTs(canvasCols) {
-        const wav = state.streamWavMeta;
-        const file = state.streamFile;
-        if (!wav || !file || canvasCols < 2) return;
-        const myToken = ++state.localWavRenderToken;
-        const t0 = state.viewT0;
-        const t1 = state.viewT1;
-        const cols = layerColumns(canvasCols);
-        const n = activeFftSize;
+      /* =========================================================================
+       * The frequency analysis of one spectrogram column. It runs in background
+       * workers, built from these same functions, or on this thread without them.
+       * ========================================================================= */
+      async function scanJob(job) {
+        const n = job.fft;
         const hop = n >> 1;
-        const chunk = n * 64;
-        const mode = currentChannelMode();
-        const cache = beginLayer(cols, t0, t1, wav.sampleRate);
-        setSpecLoadProgress(0.02);
-        let lastPaint = 0;
-
-        const preview = needsPreview(cols, t0, t1, wav.sampleRate);
-        setSpecPreview(preview);
-        if (preview) {
-          const lastFrame = Math.max(0, wav.totalFrames - n);
-          for (let c = 0; c < cols; c++) {
-            const starts = previewStarts(columnSpan(c, cols, t0, Math.max(0.005, t1 - t0), wav.sampleRate));
-            const reads = await Promise.all(starts.map((start) => {
-              const from = wav.dataOffset + Math.min(start, lastFrame) * wav.bytesPerFrame;
-              return file.slice(from, from + n * wav.bytesPerFrame).arrayBuffer();
-            }));
-            if (myToken !== state.localWavRenderToken || n !== activeFftSize) return;
-            for (const bytes of reads) peakFrameInto(wavToMono(bytes, wav, mode), 0, cache, c * activeFftBins);
+        const out = new Float32Array(n >> 1).fill(-160);
+        const [start, end] = job.span;
+        if (job.samples) {
+          if (job.starts) {
+            for (const s of job.starts) peakFrameInto(job.samples, s, out, 0);
+          } else {
+            for (let pos = start; ; pos += hop) {
+              const last = pos + n >= end;
+              peakFrameInto(job.samples, last ? end - n : pos, out, 0);
+              if (last) break;
+            }
           }
-          state.specFilledCols = cols;
+          return out;
+        }
+        /* large WAV: read only what the column needs */
+        const { file, wav, mode } = job;
+        const read = async (a, b) => {
+          const bytes = await file.slice(wav.dataOffset + a * wav.bytesPerFrame, wav.dataOffset + b * wav.bytesPerFrame).arrayBuffer();
+          return n === activeFftSize ? wavToMono(bytes, wav, mode) : null;
+        };
+        if (job.starts) {
+          const lastFrame = Math.max(0, wav.totalFrames - n);
+          const frames = await Promise.all(job.starts.map((s) => read(Math.min(s, lastFrame), Math.min(s, lastFrame) + n)));
+          for (const mono of frames) {
+            if (!mono) return null;
+            peakFrameInto(mono, 0, out, 0);
+          }
+          return out;
+        }
+        const chunk = n * 64;
+        for (let p = start; p < end; p += chunk) {
+          const a = Math.min(p, Math.max(0, wav.totalFrames - n));
+          const b = Math.min(wav.totalFrames, end, p + chunk + hop);
+          const mono = await read(a, Math.max(a, b));
+          if (!mono) return null; /* the view or FFT size changed while reading */
+          for (let s = 0; ; s += hop) {
+            const last = s + n >= mono.length;
+            peakFrameInto(mono, last ? Math.max(0, mono.length - n) : s, out, 0);
+            if (last) break;
+          }
+        }
+        return out;
+      }
+
+      let scanPool = null; /* null: not built yet. false: workers unavailable */
+      let scanSeq = 0;
+      const scanPending = new Map();
+
+      function getScanPool() {
+        if (scanPool !== null) return scanPool;
+        try {
+          const source = `let activeFftSize, activeFftBins, activeWin, activeWinInvGain, activeBitRev, activeCosTbl, activeSinTbl, fftRe, fftIm;
+${[channelNumber, configureFFTEngine, runFFT, peakFrameInto, wavToMono, scanJob].map(String).join('\n')}
+onmessage = async (e) => {
+  const { id, job } = e.data;
+  try {
+    if (job.fft !== activeFftSize) configureFFTEngine(job.fft);
+    const db = await scanJob(job);
+    postMessage({ id, db }, db ? [db.buffer] : []);
+  } catch (err) {
+    postMessage({ id, error: String(err) });
+  }
+};`;
+          const url = URL.createObjectURL(new Blob([source], { type: 'application/javascript' }));
+          /* leave cores for the audio thread and the page */
+          const count = Math.max(1, Math.min(6, (navigator.hardwareConcurrency || 4) - 2));
+          scanPool = Array.from({ length: count }, () => {
+            const worker = new Worker(url);
+            worker.onmessage = (e) => {
+              const waiting = scanPending.get(e.data.id);
+              if (!waiting) return;
+              scanPending.delete(e.data.id);
+              if (e.data.error) waiting.reject(new Error(e.data.error));
+              else waiting.resolve(e.data.db);
+            };
+            worker.onerror = () => {
+              scanPool = false;
+              for (const waiting of scanPending.values()) waiting.reject(new Error('scan worker failed'));
+              scanPending.clear();
+            };
+            return worker;
+          });
+        } catch (_) {
+          scanPool = false;
+        }
+        return scanPool;
+      }
+
+      async function scanColumns(cols, makeJob, onColumn, stale) {
+        const pool = getScanPool();
+        if (pool) {
+          let next = 0;
+          const lane = async (worker) => {
+            while (next < cols && !stale()) {
+              const c = next++;
+              const { job, transfer } = makeJob(c);
+              const db = await new Promise((resolve, reject) => {
+                const id = ++scanSeq;
+                scanPending.set(id, { resolve, reject });
+                worker.postMessage({ id, job }, transfer || []);
+              });
+              if (db && !stale()) onColumn(c, db);
+            }
+          };
+          try {
+            /* two lanes each, so a worker never waits for this thread to hand it more */
+            await Promise.all(pool.flatMap((worker) => [lane(worker), lane(worker)]));
+            return;
+          } catch (err) {
+            console.warn('Background scan failed, continuing on the main thread:', err);
+            scanPool = false;
+          }
+        }
+        let sliceStart = performance.now();
+        for (let c = 0; c < cols && !stale(); c++) {
+          const db = await scanJob(makeJob(c).job);
+          if (db && !stale()) onColumn(c, db);
+          if (performance.now() - sliceStart > 14) {
+            await new Promise(requestAnimationFrame);
+            sliceStart = performance.now();
+          }
+        }
+      }
+
+      /* Builds one layer of the view: a preview of long columns first, then every frame */
+      async function runScan(cols, t0, t1, sr, jobFor, stale) {
+        const cache = beginLayer(cols, t0, t1, sr);
+        const bins = activeFftBins;
+        const preview = needsPreview(cols, t0, t1, sr);
+        setSpecPreview(preview);
+        let lastPaint = performance.now();
+        const paint = () => {
           state.speechDirty = true;
           state.colorDirty = true;
           paintSpectrogramFromCache();
           lastPaint = performance.now();
-        }
-
-        for (let c = 0; c < cols; c++) {
-          const [start, end] = columnSpan(c, cols, t0, Math.max(0.005, t1 - t0), wav.sampleRate);
-          for (let p = start; p < end; p += chunk) {
-            const a = Math.min(p, Math.max(0, wav.totalFrames - n));
-            const b = Math.min(wav.totalFrames, end, p + chunk + hop);
-            const from = wav.dataOffset + a * wav.bytesPerFrame;
-            const bytes = await file.slice(from, wav.dataOffset + Math.max(a, b) * wav.bytesPerFrame).arrayBuffer();
-            if (myToken !== state.localWavRenderToken || n !== activeFftSize) return;
-            const mono = wavToMono(bytes, wav, mode);
-            for (let s = 0; ; s += hop) {
-              const last = s + n >= mono.length;
-              peakFrameInto(mono, last ? Math.max(0, mono.length - n) : s, cache, c * activeFftBins);
-              if (last) break;
-            }
-          }
-          if (!preview) state.specFilledCols = c + 1;
-          const now = performance.now();
-          if (now - lastPaint > 100) {
-            lastPaint = now;
-            setSpecLoadProgress((c + 1) / cols);
-            state.speechDirty = true;
-            state.colorDirty = true;
-            paintSpectrogramFromCache();
+        };
+        for (const rough of preview ? [true, false] : [false]) {
+          const done = new Uint8Array(cols);
+          let filled = 0;
+          let count = 0;
+          await scanColumns(cols, (c) => {
+            const span = columnSpan(c, cols, t0, Math.max(0.005, t1 - t0), sr);
+            return jobFor(span, rough ? previewStarts(span) : null);
+          }, (c, db) => {
+            for (let k = 0; k < bins; k++) if (db[k] > cache[c * bins + k]) cache[c * bins + k] = db[k];
+            if (done[c]) return;
+            done[c] = 1;
+            count++;
+            while (done[filled]) filled++;
+            if (rough || !preview) state.specFilledCols = filled; /* after a preview, every column stays visible */
+            setSpecLoadProgress(count / cols);
+            /* a repaint costs far more than a column on a phone: show progress a few times a second */
+            if (count < cols && performance.now() - lastPaint >= 400) paint();
+          }, stale);
+          if (stale()) return;
+          if (rough) {
+            state.specFilledCols = cols;
+            paint();
           }
         }
-
-        state.fftDirty = false;
+        state.specFilledCols = cols;
         state.speechDirty = true;
         setSpecPreview(false);
         archiveCurrentSpecLayer();
         state.colorDirty = true;
         paintSpectrogramFromCache();
         setSpecLoadProgress(1);
+      }
+
+      function computeViewportFFTs(canvasCols) {
+        if (!state.monoSamples || canvasCols < 2) return;
+        const myToken = ++state.inMemRenderToken;
+        const samples = state.monoSamples;
+        const n = activeFftSize;
+        state.fftDirty = false;
+        setSpecLoadProgress(0.02);
+        runScan(layerColumns(canvasCols), state.viewT0, state.viewT1, state.sampleRate, (span, starts) => {
+          /* each worker gets a copy of its column's samples, with positions relative to it */
+          const lo = span[0];
+          const part = samples.slice(lo, Math.min(samples.length, span[1]));
+          const job = { fft: n, samples: part, span: [0, span[1] - lo], starts: starts && starts.map((s) => s - lo) };
+          return { job, transfer: [part.buffer] };
+        }, () => myToken !== state.inMemRenderToken || state.monoSamples !== samples || n !== activeFftSize);
+      }
+
+      async function computeLocalWavViewportFFTs(canvasCols) {
+        const wav = state.streamWavMeta;
+        const file = state.streamFile;
+        if (!wav || !file || canvasCols < 2) return;
+        const myToken = ++state.localWavRenderToken;
+        const n = activeFftSize;
+        const mode = currentChannelMode();
+        setSpecLoadProgress(0.02);
+        await runScan(layerColumns(canvasCols), state.viewT0, state.viewT1, wav.sampleRate,
+          (span, starts) => ({ job: { fft: n, file, wav, mode, span, starts } }),
+          () => myToken !== state.localWavRenderToken || n !== activeFftSize);
+        if (myToken === state.localWavRenderToken) state.fftDirty = false;
       }
 
       /* =========================================================================

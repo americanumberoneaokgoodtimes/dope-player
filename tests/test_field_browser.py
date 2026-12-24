@@ -218,6 +218,33 @@ class TestPlayer(unittest.TestCase):
         self.assertTrue(any("PREVIEW" in t for t in self.page.evaluate("window.scanLabels")), "no preview label")
         self.assertTrue(self.page.locator("#badgeScan").is_hidden(), "label left on after the full scan")
 
+    def test_workers_scan_the_spectrogram_and_draw_the_same_picture(self):
+        samples = [a + b for a, b in zip(tone(700, 48000, 60, 0.3), tone(5003, 48000, 60, 0.05))]
+        samples[1234567] = 0.9  # a one-sample click must survive
+        path = self.file("scan.wav", wav_bytes(samples, 48000))
+        picture = """() => {
+          const c = document.getElementById('spectrogramCanvas');
+          return Array.from(c.getContext('2d').getImageData(0, 0, c.width, c.height).data).join();
+        }"""
+        pictures = []
+        for init in (
+            "window.made = 0; window.Worker = class extends Worker {"
+            " constructor(...a) { super(...a); window.made++; } };",
+            "window.Worker = undefined;",
+        ):
+            self.page = self.context.new_page()
+            self.page.on("pageerror", lambda e: self.errors.append(str(e)))
+            self.open(init)
+            self.load(path)
+            self.page.wait_for_function(
+                "() => document.getElementById('specLoadBar').style.width === '0%'", timeout=60000
+            )
+            self.page.wait_for_timeout(500)
+            pictures.append(self.page.evaluate(picture))
+            if not pictures[1:]:
+                self.assertGreater(self.page.evaluate("window.made"), 0, "no worker was started")
+        self.assertEqual(hashlib.sha256(pictures[0].encode()).hexdigest(), hashlib.sha256(pictures[1].encode()).hexdigest())
+
     # -- formats -------------------------------------------------------------
     def test_aiff_loads_and_plays(self):
         self.open()
