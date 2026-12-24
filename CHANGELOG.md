@@ -33,4 +33,5 @@
 - WAV files past 4 GB without RF64 are now read and played to their full length (server and local); truncated local files are flagged.
 - An export records and reads the file that was loaded when the button was pressed, even if another track is loaded while it runs.
 - Audio that ends before its estimated duration is shown as NO DATA, not silence.
+- CLOCK DELAY control in the EQ panel lines the clock and playhead up with speaker or Bluetooth output.
 - Spectrogram recompute repaints a few times a second instead of after every work slice (15 s to 5 s or less on the test phone).

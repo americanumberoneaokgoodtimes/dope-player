@@ -56,7 +56,7 @@ Each WAV export is saved with a `.json` file recording the source name and SHA-2
 - A very long processed selection is rendered by the server with slightly different band filters and no denoise; the `.json` file says so.
 - AIFF is converted to WAV for playback, with identical samples. Compressed AIFF is not supported.
 - Tested on Chrome 160 on an Android 17 phone (SM-S948U). Firefox and Safari have not been tested.
-- The clock matched a click track to within 16 ms on desktop and 40 ms on that phone (normal speed and with denoise; half speed was not reliably measured on the phone). Speaker or Bluetooth delay is not included.
+- The clock matched a click track to within 16 ms on desktop and 40 ms on that phone (normal speed and with denoise; half speed was not reliably measured on the phone). Speaker or Bluetooth delay is not included: if you hear sounds after the playhead passes them, raise **CLOCK DELAY** (in the EQ panel) until they line up. It is remembered in this browser and does not affect exports or selections.
 - At high quality the phone takes a few seconds to draw a new view.
 
 ## Development

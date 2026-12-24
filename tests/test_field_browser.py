@@ -409,6 +409,68 @@ class TestPlayer(unittest.TestCase):
             # the uncompensated processing delay was 43 ms or more
             self.assertLess(abs(shown - actual), 0.035, heard)
 
+    def set_clock_delay(self, ms):
+        self.page.evaluate(
+            """ms => {
+              const input = document.getElementById('inpClockDelay');
+              input.value = ms;
+              input.dispatchEvent(new Event('input', { bubbles: true }));
+            }""",
+            ms,
+        )
+
+    def clock(self):
+        h, m, s = self.text("#timeDisplay").strip("()").split(":")
+        return int(h) * 3600 + int(m) * 60 + float(s)
+
+    def test_clock_delay_holds_back_the_time_and_is_remembered(self):
+        def position_after(seconds_of_play):
+            self.load(self.file("long.wav", wav_bytes(tone(440, 8000, 20), 8000)))
+            self.page.wait_for_timeout(seconds_of_play * 1000)
+            self.page.keyboard.press("Space")  # pause
+            return self.clock()
+
+        self.open()
+        self.set_clock_delay(0)
+        plain = position_after(1.5)
+        self.set_clock_delay(500)
+        self.assertEqual(self.text("#valClockDelay"), "500 ms")
+        delayed = position_after(1.5)
+        self.assertAlmostEqual(plain - delayed, 0.5, delta=0.15)
+        self.page.reload(wait_until="load")
+        self.assertEqual(self.text("#valClockDelay"), "500 ms")
+        self.assertEqual(self.page.locator("#inpClockDelay").input_value(), "500")
+        self.page.evaluate("document.getElementById('inpClockDelay').dispatchEvent(new MouseEvent('dblclick'))")
+        self.assertEqual(self.text("#valClockDelay"), "0 ms")
+
+    def test_clock_delay_does_not_shift_the_live_map(self):
+        self.open()
+        self.set_clock_delay(500)
+        blob = wav_bytes(tone(1000, 8000, 6), 8000)
+        self.page.route("**/fake/audio**", lambda r: r.fulfill(status=200, body=blob, content_type="audio/x-unknown"))
+        self.page.evaluate(
+            "() => window.PlayerAPI.loadExternalTrack('/fake/audio', 'live.mp3', true, null, null, {forceStream: true})"
+        )
+        self.page.wait_for_selector("#badgeData:not(.hidden)")
+        self.page.wait_for_timeout(2000)
+        self.page.keyboard.press("Space")
+        self.page.wait_for_timeout(300)
+        drawn_to = self.page.evaluate(
+            """() => {
+              const c = document.getElementById('spectrogramCanvas');
+              const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+              for (let x = c.width - 8; x >= 0; x--)
+                for (let y = 0; y < c.height; y++) {
+                  const p = (y * c.width + x) * 4;
+                  if (d[p] + d[p + 1] > 200 && d[p + 1] > 100) return x / c.width;
+                }
+              return 0;
+            }"""
+        )
+        # the columns reach the source position, half a second past the delayed clock
+        self.assertAlmostEqual(drawn_to * 6 - self.clock(), 0.5, delta=0.2)
+        self.set_clock_delay(0)
+
     # -- missing capabilities are stated ---------------------------------------
     def test_missing_audioworklet_is_shown(self):
         self.open("Object.defineProperty(BaseAudioContext.prototype,'audioWorklet',{get:()=>undefined})")
