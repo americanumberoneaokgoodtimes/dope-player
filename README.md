@@ -33,6 +33,7 @@ Without `--https`, denoise is unavailable, speed changes shift pitch, and audio 
 ## What you see
 
 - Each column of the spectrogram is the peak over **all** the audio it covers, so short sounds stay visible when zoomed out. They can look faint: zoom in to examine them.
+- Long views show a rough picture first, labelled **PREVIEW · SCANNING**. Until the label goes, a short sound can be missing.
 - **Red hatching means no data** (not yet played, or the spectrogram failed). It is not silence.
 - Badges at the top show the file's sample rate and channel count, warnings (such as a truncated file) and load failures.
 - The voice/whisper mask is a heuristic aid. It is not evidence that speech is present.

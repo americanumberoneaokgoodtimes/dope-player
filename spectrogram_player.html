@@ -4149,7 +4149,8 @@
         return [start, start + width];
       }
 
-      function peakFrameInto(samples, start, cache, colOffset) {
+      /* Keeps the peak squared magnitude per bin: decibels are taken once per column, not per frame */
+      function peakFrameInto(samples, start, power) {
         const n = activeFftSize;
         const total = samples.length;
         let dc = 0;
@@ -4166,9 +4167,8 @@
         }
         runFFT(fftRe, fftIm);
         for (let k = 0; k < activeFftBins; k++) {
-          const mag = Math.sqrt(fftRe[k] * fftRe[k] + fftIm[k] * fftIm[k]) * activeWinInvGain;
-          const db = 20 * Math.log10(mag + 1e-8);
-          if (db > cache[colOffset + k]) cache[colOffset + k] = db;
+          const p = fftRe[k] * fftRe[k] + fftIm[k] * fftIm[k];
+          if (p > power[k]) power[k] = p;
         }
       }
 
@@ -4246,17 +4246,25 @@
        * workers, built from these same functions, or on this thread without them.
        * ========================================================================= */
       async function scanJob(job) {
+        const power = await scanPower(job);
+        if (!power) return null;
+        const db = new Float32Array(power.length);
+        for (let k = 0; k < db.length; k++) db[k] = 20 * Math.log10(Math.sqrt(power[k]) * activeWinInvGain + 1e-8);
+        return db;
+      }
+
+      async function scanPower(job) {
         const n = job.fft;
         const hop = n >> 1;
-        const out = new Float32Array(n >> 1).fill(-160);
+        const out = new Float64Array(n >> 1);
         const [start, end] = job.span;
         if (job.samples) {
           if (job.starts) {
-            for (const s of job.starts) peakFrameInto(job.samples, s, out, 0);
+            for (const s of job.starts) peakFrameInto(job.samples, s, out);
           } else {
             for (let pos = start; ; pos += hop) {
               const last = pos + n >= end;
-              peakFrameInto(job.samples, last ? end - n : pos, out, 0);
+              peakFrameInto(job.samples, last ? end - n : pos, out);
               if (last) break;
             }
           }
@@ -4273,7 +4281,7 @@
           const frames = await Promise.all(job.starts.map((s) => read(Math.min(s, lastFrame), Math.min(s, lastFrame) + n)));
           for (const mono of frames) {
             if (!mono) return null;
-            peakFrameInto(mono, 0, out, 0);
+            peakFrameInto(mono, 0, out);
           }
           return out;
         }
@@ -4285,7 +4293,7 @@
           if (!mono) return null; /* the view or FFT size changed while reading */
           for (let s = 0; ; s += hop) {
             const last = s + n >= mono.length;
-            peakFrameInto(mono, last ? Math.max(0, mono.length - n) : s, out, 0);
+            peakFrameInto(mono, last ? Math.max(0, mono.length - n) : s, out);
             if (last) break;
           }
         }
@@ -4300,7 +4308,7 @@
         if (scanPool !== null) return scanPool;
         try {
           const source = `let activeFftSize, activeFftBins, activeWin, activeWinInvGain, activeBitRev, activeCosTbl, activeSinTbl, fftRe, fftIm;
-${[channelNumber, configureFFTEngine, runFFT, peakFrameInto, wavToMono, scanJob].map(String).join('\n')}
+${[channelNumber, configureFFTEngine, runFFT, peakFrameInto, wavToMono, scanPower, scanJob].map(String).join('\n')}
 onmessage = async (e) => {
   const { id, job } = e.data;
   try {
