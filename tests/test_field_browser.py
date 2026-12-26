@@ -390,11 +390,23 @@ class TestPlayer(unittest.TestCase):
         cdp = self.context.new_cdp_session(self.page)
         root = cdp.send("DOM.getDocument")["root"]["nodeId"]
         node = cdp.send("DOM.querySelector", {"nodeId": root, "selector": "#audioFileInput"})["nodeId"]
+        self.page.evaluate(
+            """() => {
+              const bar = document.getElementById('specLoadBar');
+              window.__bar = [];
+              new MutationObserver(() => window.__bar.push(parseFloat(bar.style.width) || 0))
+                .observe(bar, { attributes: true, attributeFilter: ['style'] });
+            }"""
+        )
         cdp.send("DOM.setFileInputFiles", {"nodeId": node, "files": [self.file("big.wav", blob)]})
         self.page.wait_for_selector("#badgeRate:not(.hidden)")
         self.page.wait_for_function(
             "() => document.getElementById('specLoadBar').style.width === '0%'", timeout=90000
         )
+        widths = self.page.evaluate("() => window.__bar")
+        done = widths.index(100)
+        self.assertEqual(widths[:done], sorted(widths[:done]), "the progress bar went backwards")
+        self.assertEqual(set(widths[done:]) - {100, 0}, set(), "the bar said finished before the scan was")
         bright = self.page.evaluate(
             """fracs => {
               const c = document.getElementById('spectrogramCanvas');

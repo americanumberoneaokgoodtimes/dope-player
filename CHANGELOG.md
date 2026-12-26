@@ -1,3 +1,7 @@
+## 2026-12-26 (scan progress and probe retries)
+- Player: on long views the progress bar no longer reaches 100% and hides when only the preview is done; one bar now covers the preview and the full scan.
+- Server: a file that could not be probed is tried again after 30 s, when it changes, or on rescan, instead of on every request.
+
 ## 2026-12-26 (quality audit fixes)
 - Server: when `ffprobe` cannot report a file's channel count, it is no longer assumed to be 2. The server says so, refuses the spectrogram and processed export (original export still works), and probes again next time. The player hides the rate badge.
 - Server: an unreadable WAV header is logged and shown as a file warning.

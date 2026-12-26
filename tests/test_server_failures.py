@@ -93,6 +93,30 @@ class TestUnknownChannelCount(Served):
         with wave.open(io.BytesIO(body)) as w:
             self.assertEqual(w.getnchannels(), 6)  # untouched, so nothing to guess
 
+    def test_an_unreadable_file_is_not_probed_on_every_request(self):
+        path = self.tmp / "broken.flac"
+        path.write_bytes(b"not audio")
+        server = self.serve(path)
+        probed, probe, now = [], dope.probe_audio_info, [1000.0]
+        self.patch(dope, "probe_audio_info", lambda p: probed.append(p) or probe(p))
+        self.patch(dope.time, "monotonic", lambda: now[0])
+
+        for _ in range(3):
+            self.assertIsNone(server.get_audio_info(path)["channels"])
+        self.assertEqual(len(probed), 1)
+
+        now[0] += dope.FAILED_PROBE_TTL + 1  # it may have been a passing fault
+        server.get_audio_info(path)
+        self.assertEqual(len(probed), 2)
+
+        path.write_bytes(b"still not audio")  # a changed file is looked at straight away
+        server.get_audio_info(path)
+        self.assertEqual(len(probed), 3)
+
+        server.rescan_playlist()  # asking for a rescan asks again
+        server.get_audio_info(path)
+        self.assertEqual(len(probed), 4)
+
     def test_a_failed_probe_is_tried_again(self):
         path = self.six_channel_flac()
         server = self.serve(path)

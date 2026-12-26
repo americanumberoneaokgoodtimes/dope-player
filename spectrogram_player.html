@@ -4443,7 +4443,8 @@ onmessage = async (e) => {
             count++;
             while (done[filled]) filled++;
             if (rough || !preview) state.specFilledCols = filled; /* after a preview, every column stays visible */
-            setSpecLoadProgress(count / cols);
+            /* one bar for both passes: full must not be announced when only the preview is */
+            setSpecLoadProgress(preview ? ((rough ? 0 : cols) + count) / (2 * cols) : count / cols);
             /* a repaint costs far more than a column on a phone: show progress a few times a second */
             if (count < cols && performance.now() - lastPaint >= 400) paint();
           }, stale);

@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 import webbrowser
 
@@ -63,6 +64,7 @@ _WAVE_EXT_GUID_TAIL = b"\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 # Server-side large-file spectrogram & probing configuration
 SPEC_FFT_SIZE = 2048
 FFMPEG_TIMEOUT_BASE = 300       # Seconds, plus the length of the audio, before ffmpeg is stopped
+FAILED_PROBE_TTL = 30           # Seconds before a file that could not be probed is tried again
 UNKNOWN_CHANNELS = (
     "channel count unknown: ffprobe is missing or could not read this file, so the server will not mix it"
 )
@@ -1150,6 +1152,7 @@ class ResonanceHTTPServer(ThreadingMixIn, HTTPServer):
         self._rebuild_track_map_locked()
         self.volume_percent = 80
         self.info_cache: OrderedDict[tuple[str, int, int], dict] = OrderedDict()
+        self.failed_probes: dict = {}  # file key -> (when, ffprobe used, info)
         self.spec_cache: OrderedDict[tuple, tuple] = OrderedDict()
 
     def finish_request(self, request, client_address):
@@ -1229,12 +1232,14 @@ class ResonanceHTTPServer(ThreadingMixIn, HTTPServer):
         if self.audio_dir is None:
             with self._lock:
                 self.info_cache.clear()
+                self.failed_probes.clear()
                 return len(self.playlist)
         scanned = scan_audio_directory(self.audio_dir, recursive=self.recursive)
         with self._lock:
             self.playlist = scanned
             self._rebuild_track_map_locked()
             self.info_cache.clear()
+            self.failed_probes.clear()
             return len(self.playlist)
 
     def get_playlist_snapshot(self) -> list[tuple[str, Path]]:
@@ -1262,10 +1267,21 @@ class ResonanceHTTPServer(ThreadingMixIn, HTTPServer):
             if cached is not None:
                 self.info_cache.move_to_end(key)
                 return cached
+            failed = self.failed_probes.get(key)
+        if failed:
+            when, tool, info = failed
+            if tool == FFPROBE_BIN and time.monotonic() - when < FAILED_PROBE_TTL:
+                return info
         info = probe_audio_info(file_path)
         if info["channels"] is None:
-            return info  # a probe can fail once: ask again next time
+            # A fault can pass, so this is kept only briefly: probing may take seconds
+            with self._lock:
+                if len(self.failed_probes) >= 256:
+                    self.failed_probes.clear()
+                self.failed_probes[key] = (time.monotonic(), FFPROBE_BIN, info)
+            return info
         with self._lock:
+            self.failed_probes.pop(key, None)
             self.info_cache[key] = info
             self.info_cache.move_to_end(key)
             while len(self.info_cache) > 256:
