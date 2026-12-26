@@ -1,3 +1,17 @@
+## 2026-12-26 (quality audit fixes)
+- Server: when `ffprobe` cannot report a file's channel count, it is no longer assumed to be 2. The server says so, refuses the spectrogram and processed export (original export still works), and probes again next time. The player hides the rate badge.
+- Server: an unreadable WAV header is logged and shown as a file warning.
+- Server: export and transcode `ffmpeg` runs are stopped after 300 s plus the audio length, and one file's transcode no longer blocks another's.
+- Removed the unused `SPEC_BINS` constant and the `setServerIndex` call.
+- Added `tests/test_server_failures.py`.
+
+## 2026-12-26 (architecture review fixes)
+- Server: L+R of more than two channels is now an equal mix, as in the player, in compressed spectrograms (ffmpeg's downmix dropped the LFE channel of 5.1 files) and in processed exports (which kept every channel). Processed exports of mono files are now stereo, as the sidecar says.
+- Server: the 60 Hz and 16 kHz EQ bands of processed exports are shelf filters, as heard in the player (were peaking filters). Long exports made earlier with those bands raised or cut differ from what was heard.
+- Player: server tracks load through the same code as local ones, so Previous in shuffle returns to the track you left. The injected bridge now only supplies the playlist, volume and folder reload.
+- Split `drawOverlay`, `computeSpeechMask` and `_handle_export` into smaller functions; outputs unchanged.
+- Added `tests/test_server_page_parity.py` and `tests/test_server_playlist_browser.py`.
+
 ## 2026-12-16
 - Restored `spectrogram_player.html` from `git HEAD` and merged hardened updates from `Dope3.html` and `Dope4.html` (2048-pt 75%-overlap `SpectralDenoiserProcessor`, `applyDenoiseParams()`, `SpeechHighlightDSP.estimateNoiseFloor`, `refNoiseFloorDb` zoomed speech masking, `trackFetchController` abort handling, playback clock re-anchoring, debounced `fftDirty` rendering, and `.blur()` UI fixes).
 - Restored `dope.py` from `git HEAD` and added finite-number (`math.isfinite`) validation on `/api/spectrogram/` and `/api/export/` parameters, plus bounded `Content-Length` and thread-safe `_lock` synchronization on `POST /api/volume`.

@@ -1521,6 +1521,86 @@
           const f2600  = Math.max(f1000, Math.min(bEnd, Math.floor(2600 / hzPerBin)));
           if (bEnd <= bStart + 2 || f4000 <= f250 + 2) return outMask;
 
+          const band = { bStart, bEnd, f250, f4000, f1000, f2600 };
+          const { smoothNoiseDb, overSubDb } = estimateStationaryNoise(dbMatrix, cols, bins, band, noiseSubAmt, refNoiseFloorDb);
+          const cleanExcess = new Float32Array(bins);
+          const prefixSum   = new Float32Array(bins + 1);
+          const localSmooth = new Float32Array(bins);
+          const wideValley  = new Float32Array(bins);
+          const rawMask     = new Float32Array(total);
+
+          const halfWin = Math.max(2, Math.round((1.0 - tightParam * 0.72) * (160 / Math.max(10, hzPerBin))));
+          const sigmaBins = Math.max(1.1, (1.0 - tightParam * 0.78) * (135 / Math.max(10, hzPerBin)));
+          const invTwoSigmaSq = 1.0 / (2.0 * sigmaBins * sigmaBins);
+          const findPitch = harmonicPitchFinder(cleanExcess, band, hzPerBin);
+          const bandWeight = vocalBandWeights(bins, band, hzPerBin, whisperParam);
+          const shape = { band, halfWin, invTwoSigmaSq, tightParam, threshParam, bandWeight, localSmooth, wideValley, rawMask };
+
+          for (let c = 0; c < cols; c++) {
+            const base = c * bins;
+            cleanExcess.fill(0);
+
+            // Step A: Spectral oversubtraction against stationary noise floor
+            let framePeakExcess = 0;
+            let activeBins = 0;
+            for (let k = bStart; k <= bEnd; k++) {
+              const rawDb = dbMatrix[base + k];
+              const excess = rawDb - (smoothNoiseDb[k] + overSubDb);
+              if (excess > 0) {
+                cleanExcess[k] = excess;
+                if (excess > framePeakExcess) framePeakExcess = excess;
+                activeBins++;
+              }
+            }
+
+            if (framePeakExcess < 2.0 || activeBins < 2) continue;
+
+            // Step B: O(1) prefix-sum local peak prominence
+            prefixSum[bStart] = 0;
+            for (let k = bStart; k <= bEnd; k++) {
+              prefixSum[k + 1] = prefixSum[k] + cleanExcess[k];
+            }
+            for (let k = bStart; k <= bEnd; k++) {
+              const km1 = Math.max(bStart, k - 1);
+              const kp1 = Math.min(bEnd, k + 1);
+              localSmooth[k] = 0.25 * cleanExcess[km1] + 0.50 * cleanExcess[k] + 0.25 * cleanExcess[kp1];
+
+              const w0 = Math.max(bStart, k - halfWin);
+              const w1 = Math.min(bEnd, k + halfWin);
+              wideValley[k] = (prefixSum[w1 + 1] - prefixSum[w0]) / Math.max(1, w1 - w0 + 1);
+            }
+
+            const { voicedScore, estF0Bins } = findPitch();
+
+            // Step D: Formant ridge coherence (detects F1 + F2/F3 multi-formant peaks for whisper mode)
+            let f1Peak = 0, f2Peak = 0;
+            for (let k = f250; k < f1000; k++) {
+              const prom = localSmooth[k] - wideValley[k];
+              if (prom > f1Peak) f1Peak = prom;
+            }
+            for (let k = f1000; k <= f2600; k++) {
+              const prom = localSmooth[k] - wideValley[k];
+              if (prom > f2Peak) f2Peak = prom;
+            }
+            const dualFormantCoherence = Math.max(0, Math.min(1, (Math.min(f1Peak, f2Peak) - 1.8) / 11.0));
+            const whisperModeWeight = whisperParam * (1.0 - voicedScore * 0.65) * dualFormantCoherence;
+
+            const frameSpeechConf = Math.max(
+              voicedScore * 0.95,
+              whisperModeWeight * 1.15,
+              (voicedScore * 0.65 + dualFormantCoherence * 0.55)
+            );
+            if (frameSpeechConf < 0.08) continue;
+
+            scoreFrameBins(base, shape, { voicedScore, estF0Bins, whisperModeWeight, frameSpeechConf });
+          }
+
+          smoothOverTime(rawMask, outMask, cols, bins, band, whisperParam);
+          return outMask;
+        }
+
+        function estimateStationaryNoise(dbMatrix, cols, bins, band, noiseSubAmt, refNoiseFloorDb) {
+          const { bStart, bEnd, f250, f4000 } = band;
           // Filter out digitally silent columns when estimating local stationary noise floor
           const activeCols = [];
           const vocalSpan = Math.max(1, f4000 - f250 + 1);
@@ -1585,16 +1665,12 @@
           // oversubtraction so low-variance vocal phrases aren't erased.
           const zoomAtten = useRefFloor ? 1.0 : Math.max(0.35, Math.min(1.0, avgSpread / 14.0));
           const overSubDb = (3.0 + noiseSubAmt * 22.0) * zoomAtten;
-          const cleanExcess = new Float32Array(bins);
-          const prefixSum   = new Float32Array(bins + 1);
-          const localSmooth = new Float32Array(bins);
-          const wideValley  = new Float32Array(bins);
-          const rawMask     = new Float32Array(total);
+          return { smoothNoiseDb, overSubDb };
+        }
 
-          const halfWin = Math.max(2, Math.round((1.0 - tightParam * 0.72) * (160 / Math.max(10, hzPerBin))));
-          const sigmaBins = Math.max(1.1, (1.0 - tightParam * 0.78) * (135 / Math.max(10, hzPerBin)));
-          const invTwoSigmaSq = 1.0 / (2.0 * sigmaBins * sigmaBins);
-
+        /* Returns a function reading the current column's cleanExcess; its scratch arrays are reused */
+        function harmonicPitchFinder(cleanExcess, band, hzPerBin) {
+          const { f250, f4000 } = band;
           // Spectral Harmonic Autocorrelation setup for human F0 (75 Hz - 420 Hz)
           const cepLen = 256;
           const cepSlice = new Float32Array(cepLen);
@@ -1604,56 +1680,7 @@
           const lagMax = Math.min(cepLen >> 1, Math.ceil(420 / Math.max(1, hzPerCepStep)));
           const corrCurve = new Float32Array(lagMax + 2);
 
-          // Vocal resonance envelope weights across 250 - 4000 Hz (F1/F2/F3 speech bands)
-          const bandWeight = new Float32Array(bins);
-          for (let k = bStart; k <= bEnd; k++) {
-            const hz = k * hzPerBin;
-            if (hz < 250) {
-              bandWeight[k] = Math.max(0, (hz - 120) / 130) * 0.45;
-            } else if (hz <= 4000) {
-              const f1Boost = Math.exp(-Math.pow((hz - 560) / 360, 2));
-              const f2Boost = Math.exp(-Math.pow((hz - 1850) / 880, 2));
-              const f3Boost = Math.exp(-Math.pow((hz - 2950) / 650, 2)) * 0.75;
-              bandWeight[k] = 0.48 + 0.52 * Math.max(f1Boost, f2Boost, f3Boost);
-            } else {
-              bandWeight[k] = Math.max(0, 1.0 - (hz - 4000) / 2500) * (0.25 + 0.35 * whisperParam);
-            }
-          }
-
-          for (let c = 0; c < cols; c++) {
-            const base = c * bins;
-            cleanExcess.fill(0);
-
-            // Step A: Spectral oversubtraction against stationary noise floor
-            let framePeakExcess = 0;
-            let activeBins = 0;
-            for (let k = bStart; k <= bEnd; k++) {
-              const rawDb = dbMatrix[base + k];
-              const excess = rawDb - (smoothNoiseDb[k] + overSubDb);
-              if (excess > 0) {
-                cleanExcess[k] = excess;
-                if (excess > framePeakExcess) framePeakExcess = excess;
-                activeBins++;
-              }
-            }
-
-            if (framePeakExcess < 2.0 || activeBins < 2) continue;
-
-            // Step B: O(1) prefix-sum local peak prominence
-            prefixSum[bStart] = 0;
-            for (let k = bStart; k <= bEnd; k++) {
-              prefixSum[k + 1] = prefixSum[k] + cleanExcess[k];
-            }
-            for (let k = bStart; k <= bEnd; k++) {
-              const km1 = Math.max(bStart, k - 1);
-              const kp1 = Math.min(bEnd, k + 1);
-              localSmooth[k] = 0.25 * cleanExcess[km1] + 0.50 * cleanExcess[k] + 0.25 * cleanExcess[kp1];
-
-              const w0 = Math.max(bStart, k - halfWin);
-              const w1 = Math.min(bEnd, k + halfWin);
-              wideValley[k] = (prefixSum[w1 + 1] - prefixSum[w0]) / Math.max(1, w1 - w0 + 1);
-            }
-
+          return () => {
             // Step C: Linearly-interpolated Spectral Harmonic Autocorrelation (F0 periodicity)
             let cepMean = 0;
             const scaleToCep = (cppSpan - 1) / Math.max(1, cepLen - 1);
@@ -1714,74 +1741,84 @@
 
             const voicedScore = Math.max(0, Math.min(1, (bestCorr - 0.16) / 0.54));
             const estF0Bins = Math.max(1.5, ((cppSpan - 1) / Math.max(1, cepLen - 1)) * refinedLag);
-            const twoPiOverF0 = (2.0 * Math.PI) / estF0Bins;
+            return { voicedScore, estF0Bins };
+          };
+        }
 
-            // Step D: Formant ridge coherence (detects F1 + F2/F3 multi-formant peaks for whisper mode)
-            let f1Peak = 0, f2Peak = 0;
-            for (let k = f250; k < f1000; k++) {
-              const prom = localSmooth[k] - wideValley[k];
-              if (prom > f1Peak) f1Peak = prom;
-            }
-            for (let k = f1000; k <= f2600; k++) {
-              const prom = localSmooth[k] - wideValley[k];
-              if (prom > f2Peak) f2Peak = prom;
-            }
-            const dualFormantCoherence = Math.max(0, Math.min(1, (Math.min(f1Peak, f2Peak) - 1.8) / 11.0));
-            const whisperModeWeight = whisperParam * (1.0 - voicedScore * 0.65) * dualFormantCoherence;
-
-            const frameSpeechConf = Math.max(
-              voicedScore * 0.95,
-              whisperModeWeight * 1.15,
-              (voicedScore * 0.65 + dualFormantCoherence * 0.55)
-            );
-            if (frameSpeechConf < 0.08) continue;
-
-            // Step E: Per-bin narrow Gaussian peak weighting + smooth harmonic comb alignment
-            for (let k = bStart; k <= bEnd; k++) {
-              const eVal = localSmooth[k];
-              if (eVal <= 0.5) continue;
-
-              const prominence = Math.max(0, eVal - wideValley[k] * (0.65 + tightParam * 0.35));
-              if (prominence <= 0.4) continue;
-
-              let distSq = 0;
-              let peakVal = eVal;
-              const searchR = Math.max(1, Math.min(5, halfWin >> 1));
-              for (let d = -searchR; d <= searchR; d++) {
-                const nk = k + d;
-                if (nk >= bStart && nk <= bEnd && localSmooth[nk] > peakVal) {
-                  peakVal = localSmooth[nk];
-                  distSq = d * d;
-                }
-              }
-              const gaussianPeakWeight = Math.exp(-distSq * invTwoSigmaSq);
-
-              // Smooth continuous harmonic comb alignment (eliminates float modulo discontinuities)
-              let harmonicAlign = 0.55;
-              if (voicedScore > 0.25 && estF0Bins > 1.5) {
-                const comb = 0.5 + 0.5 * Math.cos(k * twoPiOverF0);
-                harmonicAlign = 0.38 + 0.62 * Math.pow(comb, 1.4 + tightParam * 2.2);
-              }
-
-              const snrFactor = Math.min(1.0, eVal / 26.0);
-              const promFactor = Math.min(1.0, prominence / (14.0 - tightParam * 5.0));
-              const modeBlend = Math.max(
-                voicedScore * harmonicAlign,
-                whisperModeWeight * (0.65 + 0.35 * gaussianPeakWeight)
-              );
-
-              let score = bandWeight[k] * gaussianPeakWeight * promFactor * (0.42 * snrFactor + 0.58 * modeBlend) * (0.55 + 0.65 * frameSpeechConf);
-
-              const gate = 0.06 + threshParam * 0.62;
-              if (score <= gate) {
-                score = 0;
-              } else {
-                score = Math.min(1.0, (score - gate) / Math.max(0.12, 1.0 - gate * 0.85));
-              }
-              rawMask[base + k] = score;
+        function vocalBandWeights(bins, band, hzPerBin, whisperParam) {
+          const { bStart, bEnd } = band;
+          // Vocal resonance envelope weights across 250 - 4000 Hz (F1/F2/F3 speech bands)
+          const bandWeight = new Float32Array(bins);
+          for (let k = bStart; k <= bEnd; k++) {
+            const hz = k * hzPerBin;
+            if (hz < 250) {
+              bandWeight[k] = Math.max(0, (hz - 120) / 130) * 0.45;
+            } else if (hz <= 4000) {
+              const f1Boost = Math.exp(-Math.pow((hz - 560) / 360, 2));
+              const f2Boost = Math.exp(-Math.pow((hz - 1850) / 880, 2));
+              const f3Boost = Math.exp(-Math.pow((hz - 2950) / 650, 2)) * 0.75;
+              bandWeight[k] = 0.48 + 0.52 * Math.max(f1Boost, f2Boost, f3Boost);
+            } else {
+              bandWeight[k] = Math.max(0, 1.0 - (hz - 4000) / 2500) * (0.25 + 0.35 * whisperParam);
             }
           }
 
+          return bandWeight;
+        }
+
+        // Step E: Per-bin narrow Gaussian peak weighting + smooth harmonic comb alignment
+        function scoreFrameBins(base, shape, voice) {
+          const { band, halfWin, invTwoSigmaSq, tightParam, threshParam, bandWeight, localSmooth, wideValley, rawMask } = shape;
+          const { bStart, bEnd } = band;
+          const { voicedScore, estF0Bins, whisperModeWeight, frameSpeechConf } = voice;
+          const twoPiOverF0 = (2.0 * Math.PI) / estF0Bins;
+          for (let k = bStart; k <= bEnd; k++) {
+            const eVal = localSmooth[k];
+            if (eVal <= 0.5) continue;
+
+            const prominence = Math.max(0, eVal - wideValley[k] * (0.65 + tightParam * 0.35));
+            if (prominence <= 0.4) continue;
+
+            let distSq = 0;
+            let peakVal = eVal;
+            const searchR = Math.max(1, Math.min(5, halfWin >> 1));
+            for (let d = -searchR; d <= searchR; d++) {
+              const nk = k + d;
+              if (nk >= bStart && nk <= bEnd && localSmooth[nk] > peakVal) {
+                peakVal = localSmooth[nk];
+                distSq = d * d;
+              }
+            }
+            const gaussianPeakWeight = Math.exp(-distSq * invTwoSigmaSq);
+
+            // Smooth continuous harmonic comb alignment (eliminates float modulo discontinuities)
+            let harmonicAlign = 0.55;
+            if (voicedScore > 0.25 && estF0Bins > 1.5) {
+              const comb = 0.5 + 0.5 * Math.cos(k * twoPiOverF0);
+              harmonicAlign = 0.38 + 0.62 * Math.pow(comb, 1.4 + tightParam * 2.2);
+            }
+
+            const snrFactor = Math.min(1.0, eVal / 26.0);
+            const promFactor = Math.min(1.0, prominence / (14.0 - tightParam * 5.0));
+            const modeBlend = Math.max(
+              voicedScore * harmonicAlign,
+              whisperModeWeight * (0.65 + 0.35 * gaussianPeakWeight)
+            );
+
+            let score = bandWeight[k] * gaussianPeakWeight * promFactor * (0.42 * snrFactor + 0.58 * modeBlend) * (0.55 + 0.65 * frameSpeechConf);
+
+            const gate = 0.06 + threshParam * 0.62;
+            if (score <= gate) {
+              score = 0;
+            } else {
+              score = Math.min(1.0, (score - gate) / Math.max(0.12, 1.0 - gate * 0.85));
+            }
+            rawMask[base + k] = score;
+          }
+        }
+
+        function smoothOverTime(rawMask, outMask, cols, bins, band, whisperParam) {
+          const { bStart, bEnd } = band;
           // Step F: Multi-tap temporal coherence pass (reduces speckle while preserving transients)
           for (let c = 0; c < cols; c++) {
             const base = c * bins;
@@ -1800,8 +1837,6 @@
               outMask[base + k] = (finalVal * 255) | 0;
             }
           }
-
-          return outMask;
         }
 
         return { estimateNoiseFloor, computeSpeechMask };
@@ -3713,11 +3748,10 @@
         // Mode === 'OFF': auto-advance through directory until the last file finishes, then stop cleanly
         if (state.playlist.length > 1 && state.playlistIndex < state.playlist.length - 1) {
           const nextIdx = state.playlistIndex + 1;
-          if (!state.usingLocalPlaylist &&
-              typeof state.playlist[state.playlistIndex]?.demoId !== 'number' &&
-              window.AndroidBridge &&
-              typeof window.AndroidBridge.loadTrackByIndex !== 'function' &&
-              typeof window.AndroidBridge.loadNextTrack === 'function') {
+          const next = state.playlist[nextIdx];
+          /* a host app may list tracks by position only; just those are its to load */
+          const loadable = next.url || next.file || next.handle || typeof next.demoId === 'number';
+          if (!loadable && typeof window.AndroidBridge?.loadNextTrack === 'function') {
             try {
               window.AndroidBridge.loadNextTrack();
               return;
@@ -3954,7 +3988,8 @@
         }
         routeSources();
         els.badgeRate.textContent = formatRate(state.sourceSampleRate, state.channels, state.resampled);
-        els.badgeRate.classList.remove('hidden');
+        /* null: the server could not read the format, so there is nothing true to show */
+        els.badgeRate.classList.toggle('hidden', info.channels === null);
         if (info.warnings && info.warnings.length) setDataNotice(`WARNING: ${info.warnings.join('; ')}`);
       }
 
@@ -4021,7 +4056,6 @@
         }
 
         if (entry.url && !entry.file && !entry.handle) {
-          if (window.AndroidBridge?.setServerIndex) window.AndroidBridge.setServerIndex(clamped);
           await loadExternalTrack(entry.url, entry.name, autoplay, clamped, state.playlist.length, {
             id: entry.id,
             size: entry.size,
@@ -5036,11 +5070,7 @@ onmessage = async (e) => {
           row.appendChild(rightSpan);
           row.addEventListener('click', () => {
             setPlaylistOpen(false);
-            if (!state.usingLocalPlaylist && item.url && window.AndroidBridge?.loadTrackAt) {
-              window.AndroidBridge.loadTrackAt(idx, true);
-            } else {
-              loadTrack(idx, true, true);
-            }
+            loadTrack(idx, true, true);
           });
           els.playlistItems.appendChild(row);
         });
@@ -6103,6 +6133,14 @@ onmessage = async (e) => {
         ovlCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ovlCtx.clearRect(0, 0, w, h);
 
+        drawGrid(w, h);
+        drawSelectionBox(w, h);
+        drawDraftRect(w, h);
+        drawCrosshair(w, h);
+        drawPlayhead(w, h);
+      }
+
+      function drawGrid(w, h) {
         if (state.showGrid) {
           ovlCtx.save();
           ovlCtx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
@@ -6130,7 +6168,9 @@ onmessage = async (e) => {
           ovlCtx.stroke();
           ovlCtx.restore();
         }
+      }
 
+      function drawSelectionBox(w, h) {
         if (state.selection) {
           const sx0 = timeToX(state.selection.t0, w);
           const sx1 = timeToX(state.selection.t1, w);
@@ -6177,6 +6217,9 @@ onmessage = async (e) => {
           }
         }
 
+      }
+
+      function drawDraftRect(w, h) {
         if (state.draftRect) {
           const d = state.draftRect;
           const rx = Math.min(d.x0, d.x1);
@@ -6211,6 +6254,9 @@ onmessage = async (e) => {
           }
         }
 
+      }
+
+      function drawCrosshair(w, h) {
         if (state.showCrosshair && state.hoverPt && !state.draftRect && gestureMode === 'idle') {
           const hp = state.hoverPt;
           if (hp.x >= 0 && hp.x <= w && hp.y >= 0 && hp.y <= h) {
@@ -6254,6 +6300,9 @@ onmessage = async (e) => {
           }
         }
 
+      }
+
+      function drawPlayhead(w, h) {
         const t = getLiveCurrentTime();
         if (t >= state.viewT0 && t <= state.viewT1) {
           const px = timeToX(t, w);
@@ -7495,6 +7544,7 @@ onmessage = async (e) => {
         setSystemVolume: (pct) => setSystemVolume(pct, false),
         zoomToSelection,
         loadExternalTrack,
+        loadTrack,
         isUsingLocalPlaylist: () => state.usingLocalPlaylist,
         setServerPlaylist: (tracks) => {
           if (!Array.isArray(tracks) || !tracks.length) {
@@ -7504,6 +7554,11 @@ onmessage = async (e) => {
           }
           state.hasServerPlaylist = true;
           if (!state.usingLocalPlaylist) {
+            /* history and position are list positions: they mean nothing in a different list */
+            if (state.playlist.length !== tracks.length || tracks.some((t, i) => state.playlist[i].id !== t.id)) {
+              state.playHistory = [];
+              state.playlistIndex = -1;
+            }
             state.playlist = tracks.map((t) => ({
               id: t.id,
               name: t.name,

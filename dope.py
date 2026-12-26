@@ -62,7 +62,10 @@ _WAVE_EXT_GUID_TAIL = b"\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 
 # Server-side large-file spectrogram & probing configuration
 SPEC_FFT_SIZE = 2048
-SPEC_BINS = SPEC_FFT_SIZE >> 1  # Default 1024 frequency bins
+FFMPEG_TIMEOUT_BASE = 300       # Seconds, plus the length of the audio, before ffmpeg is stopped
+UNKNOWN_CHANNELS = (
+    "channel count unknown: ffprobe is missing or could not read this file, so the server will not mix it"
+)
 SPEC_DB_MIN = -160.0            # Deep -160dB floor to support high-power contrast/depth control
 FFMPEG_BIN = shutil.which("ffmpeg")
 FFPROBE_BIN = shutil.which("ffprobe")
@@ -310,7 +313,8 @@ def parse_wav_header(file_path: Path) -> dict | None:
             "data_size": data_size,
             "duration": total_frames / float(sample_rate),
         }
-    except Exception:
+    except Exception as exc:
+        print(f"[WARN] WAV header parse failed ({file_path.name}): {exc}")
         return None
 
 
@@ -321,10 +325,11 @@ def probe_audio_info(file_path: Path) -> dict:
         "name": file_path.name,
         "size": size,
         "duration": 0.0,
-        "sample_rate": 48000,
-        "channels": 2,
+        "sample_rate": None,  # None until read from the file: never a guess
+        "channels": None,
         "wav": None,
         "has_spectrogram": False,
+        "warnings": [],
     }
 
     if file_path.suffix.lower() == ".wav":
@@ -336,6 +341,7 @@ def probe_audio_info(file_path: Path) -> dict:
             info["channels"] = wav["channels"]
             info["has_spectrogram"] = bool(wav["is_pcm_wav"] or FFMPEG_BIN)
             return info
+        info["warnings"].append("WAV header could not be read: the file may be damaged")
 
     if FFPROBE_BIN:
         try:
@@ -370,7 +376,9 @@ def probe_audio_info(file_path: Path) -> dict:
         except Exception as exc:
             print(f"[WARN] ffprobe failed for {file_path.name}: {exc}")
 
-    info["has_spectrogram"] = bool(FFMPEG_BIN)
+    if info["channels"] is None:
+        info["warnings"].append(UNKNOWN_CHANNELS)
+    info["has_spectrogram"] = bool(FFMPEG_BIN) and info["channels"] is not None
     return info
 
 
@@ -389,7 +397,25 @@ def _channel_number(mode: str) -> int:
     return int(match.group(1)) if match else 0
 
 
-def _ffmpeg_channel_args(channel_mode: str) -> list[str]:
+# The player's EQ, as (centre Hz, Web Audio filter type, Q). Web Audio ignores Q on shelves.
+EQ_BANDS = [
+    (60, "lowshelf", None),
+    (170, "peaking", 1.4),
+    (350, "peaking", 1.4),
+    (1000, "peaking", 1.4),
+    (2500, "peaking", 1.4),
+    (5000, "peaking", 1.4),
+    (10000, "peaking", 1.4),
+    (16000, "highshelf", None),
+]
+
+
+def _equal_mix(channels: int) -> str:
+    """pan expression giving every channel the same weight, as the player does."""
+    return "+".join(f"{1 / channels:.8f}*c{i}" for i in range(channels))
+
+
+def _ffmpeg_channel_args(channel_mode: str, channels: int = 2) -> list[str]:
     if channel_mode == "L":
         return ["-af", "pan=mono|c0=c0", "-ac", "1"]
     if channel_mode == "R":
@@ -399,6 +425,9 @@ def _ffmpeg_channel_args(channel_mode: str) -> list[str]:
     number = _channel_number(channel_mode)
     if number:
         return ["-af", f"pan=mono|c0=c{number - 1}", "-ac", "1"]
+    if channels > 2:
+        # ffmpeg's own downmix weights a surround layout unevenly and drops the LFE channel
+        return ["-af", f"pan=mono|c0={_equal_mix(channels)}", "-ac", "1"]
     return ["-ac", "1"]
 
 
@@ -556,14 +585,14 @@ def _fft_db_u8_single(frame_floats, fft_size: int = SPEC_FFT_SIZE) -> bytes:
 
 
 def _build_accurate_ffmpeg_seek_cmd(
-    file_path: Path, t0: float, dur: float, analysis_sr: int, channel_mode: str = "L+R"
+    file_path: Path, t0: float, dur: float, analysis_sr: int, channel_mode: str = "L+R", channels: int = 2
 ) -> list[str]:
     """
     Hybrid two-stage FFmpeg seek:
       - Fast coarse input seek (-ss before -i) jumps 2.0s before `t0` in <5ms even in 4+ GB files.
       - Exact output trim (-ss after -i) decodes just the 2.0s lead-in for 100% sample-accurate alignment.
     """
-    ch_args = _ffmpeg_channel_args(_normalize_channel_mode(channel_mode))
+    ch_args = _ffmpeg_channel_args(_normalize_channel_mode(channel_mode), channels)
     lead_in = 2.0
     if t0 > lead_in:
         coarse = t0 - lead_in
@@ -603,6 +632,7 @@ def _build_accurate_ffmpeg_export_cmd(
     eq_gains: list[float] | None = None,
     out_path: str = "pipe:1",
     src_sr: int = 48000,
+    channels: int = 2,
 ) -> list[str]:
     """
     Build sample-accurate FFmpeg export command with two-stage coarse-plus-fine seeking:
@@ -631,6 +661,11 @@ def _build_accurate_ffmpeg_export_cmd(
     elif _channel_number(ch_mode):
         source = f"c{_channel_number(ch_mode) - 1}"
         filters.append(f"pan=stereo|c0={source}|c1={source}")
+    elif channels == 1:
+        filters.append("pan=stereo|c0=c0|c1=c0")
+    elif channels > 2:
+        mix = _equal_mix(channels)
+        filters.append(f"pan=stereo|c0={mix}|c1={mix}")
 
     if f0 > 20.0:
         for _ in range(4):
@@ -639,10 +674,13 @@ def _build_accurate_ffmpeg_export_cmd(
         for _ in range(4):
             filters.append(f"lowpass=f={f1:.1f}")
 
-    eq_freqs = [60, 170, 350, 1000, 2500, 5000, 10000, 16000]
-    for freq, g in zip(eq_freqs, eq_list):
-        if abs(g) >= 0.25:
-            filters.append(f"equalizer=f={freq}:t=q:w=1.4:g={g:.2f}")
+    for (freq, kind, q), g in zip(EQ_BANDS, eq_list):
+        if abs(g) < 0.25:
+            continue
+        if kind == "peaking":
+            filters.append(f"equalizer=f={freq}:t=q:w={q}:g={g:.2f}")
+        else:  # shelf slope 1, as Web Audio defines it
+            filters.append(f"{kind}=f={freq}:t=s:w=1:g={g:.2f}")
 
     filters.append(f"atrim=start={fine:.4f}:duration={export_dur:.4f}")
     filters.append("asetpts=PTS-STARTPTS")
@@ -869,6 +907,10 @@ def prepare_server_spectrogram_stream(
     if error_out is None:
         error_out = {}
 
+    if info.get("channels", 2) is None:
+        error_out["stderr"] = UNKNOWN_CHANNELS
+        return None
+
     tbl = _get_fft_tables(fft_size)
     n, bins = tbl["size"], tbl["bins"]
     cols = max(32, min(420, int(cols)))
@@ -892,7 +934,9 @@ def prepare_server_spectrogram_stream(
             return None
         analysis_sr = min(SPEC_MAX_ANALYSIS_SR, max(8000, sr))
         source = _FfmpegSampleSource(
-            _build_accurate_ffmpeg_seek_cmd(file_path, t0, t_span, analysis_sr, channel_mode=ch_mode)
+            _build_accurate_ffmpeg_seek_cmd(
+                file_path, t0, t_span, analysis_sr, channel_mode=ch_mode, channels=int(info.get("channels") or 2)
+            )
         )
         # Fail before any header is sent if the decoder cannot produce audio at all
         source._read_to(1)
@@ -1016,65 +1060,21 @@ def _sha256_file(file_path: Path) -> str:
 BRIDGE_SCRIPT = r"""
 <script>
 (() => {
-  let serverPlaylist = [];
-  let serverIndex = 0;
   let serverVolume = 80;
-  const STREAM_THRESHOLD = 96 * 1024 * 1024;
 
-  async function loadServerTrack(idx, autoplay) {
-    if (!serverPlaylist.length || !window.PlayerAPI) return;
-    serverIndex = ((idx % serverPlaylist.length) + serverPlaylist.length) % serverPlaylist.length;
-    const item = serverPlaylist[serverIndex];
-    await window.PlayerAPI.loadExternalTrack(
-      item.url,
-      item.name,
-      autoplay,
-      serverIndex,
-      serverPlaylist.length,
-      {
-        id: item.id,
-        size: item.size,
-        infoUrl: item.info_url,
-        specUrl: item.spec_url,
-        exportUrl: item.export_url,
-        hashUrl: item.hash_url,
-        forceStream: item.size > STREAM_THRESHOLD
-      }
-    );
-  }
-
-  function loadNextTrackImpl() {
-    if (!serverPlaylist.length) return;
-    loadServerTrack(serverIndex + 1, true);
-  }
-
-  function loadPrevTrackImpl() {
-    if (!serverPlaylist.length) return;
-    loadServerTrack(serverIndex - 1, true);
-  }
-
+  // The player owns the playlist and loads every track itself; this only supplies it
   async function syncServerPlaylist(autoLoadFirst = false) {
     try {
       const resp = await fetch('/api/playlist');
       if (!resp.ok) return false;
       const data = await resp.json();
-      if (Array.isArray(data.tracks) && data.tracks.length > 0) {
-        serverPlaylist = data.tracks;
-        window.AndroidBridge.loadNextTrack = loadNextTrackImpl;
-        window.AndroidBridge.loadPrevTrack = loadPrevTrackImpl;
-        window.PlayerAPI?.setServerPlaylist?.(serverPlaylist);
-        if (autoLoadFirst && !window.PlayerAPI?.isUsingLocalPlaylist?.()) {
-          await loadServerTrack(0, false);
-        }
-        return true;
-      } else {
-        serverPlaylist = [];
-        serverIndex = 0;
-        window.AndroidBridge.loadNextTrack = loadNextTrackImpl;
-        window.AndroidBridge.loadPrevTrack = loadPrevTrackImpl;
-        window.PlayerAPI?.setServerPlaylist?.([]);
-        return false;
+      const tracks = Array.isArray(data.tracks) ? data.tracks : [];
+      window.PlayerAPI?.setServerPlaylist?.(tracks);
+      if (!tracks.length) return false;
+      if (autoLoadFirst && !window.PlayerAPI?.isUsingLocalPlaylist?.()) {
+        await window.PlayerAPI?.loadTrack?.(0, false, false);
       }
+      return true;
     } catch (_) {
       return false;
     }
@@ -1089,15 +1089,6 @@ BRIDGE_SCRIPT = r"""
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ volume: serverVolume })
       }).catch(() => {});
-    },
-    loadNextTrack: loadNextTrackImpl,
-    loadPrevTrack: loadPrevTrackImpl,
-    loadTrackAt: (idx, autoplay = true) => {
-      loadServerTrack(idx, autoplay);
-    },
-    setServerIndex: (idx) => {
-      if (!serverPlaylist.length) return;
-      serverIndex = ((idx % serverPlaylist.length) + serverPlaylist.length) % serverPlaylist.length;
     },
     reloadServerPlaylist: async (autoLoadFirst = true) => {
       await fetch('/api/rescan', { method: 'POST' }).catch(() => {});
@@ -1147,7 +1138,8 @@ class ResonanceHTTPServer(ThreadingMixIn, HTTPServer):
         self.token = token
         self.ssl_ctx = ssl_ctx
         self.hash_cache: dict[tuple, str] = {}
-        self._transcode_lock = threading.Lock()
+        self._transcode_lock = threading.Lock()  # guards the folder and the per-file locks
+        self._transcode_locks: dict[str, threading.Lock] = {}
         self._transcode_dir: Path | None = None
         self.html_path = html_path
         self.audio_dir = audio_dir
@@ -1189,15 +1181,22 @@ class ResonanceHTTPServer(ThreadingMixIn, HTTPServer):
             if self._transcode_dir is None:
                 self._transcode_dir = Path(tempfile.mkdtemp(prefix="resonance_wav_"))
             target = self._transcode_dir / f"{key}.wav"
+            partial = self._transcode_dir / f"{key}.partial.wav"
+            file_lock = self._transcode_locks.setdefault(key, threading.Lock())
+        with file_lock:
             if not target.exists():
-                partial = self._transcode_dir / f"{key}.partial.wav"
-                res = subprocess.run(
-                    [FFMPEG_BIN, "-v", "error", "-y", "-i", str(file_path), "-vn",
-                     "-c:a", "pcm_s24le", "-rf64", "auto", str(partial)],
-                    capture_output=True, check=False,
-                )
-                if res.returncode != 0:
-                    print(f"[WARN] transcode failed ({file_path.name}): {_sanitize_ffmpeg_stderr_tail(res.stderr)}")
+                timeout = FFMPEG_TIMEOUT_BASE + (self.get_audio_info(file_path)["duration"] or 3600)
+                try:
+                    res = subprocess.run(
+                        [FFMPEG_BIN, "-v", "error", "-y", "-i", str(file_path), "-vn",
+                         "-c:a", "pcm_s24le", "-rf64", "auto", str(partial)],
+                        capture_output=True, check=False, timeout=timeout,
+                    )
+                    detail = _sanitize_ffmpeg_stderr_tail(res.stderr) if res.returncode != 0 else None
+                except subprocess.TimeoutExpired:
+                    detail = f"ffmpeg did not finish within {timeout:.0f} s"
+                if detail is not None:
+                    print(f"[WARN] transcode failed ({file_path.name}): {detail}")
                     partial.unlink(missing_ok=True)
                     return None
                 partial.replace(target)
@@ -1264,6 +1263,8 @@ class ResonanceHTTPServer(ThreadingMixIn, HTTPServer):
                 self.info_cache.move_to_end(key)
                 return cached
         info = probe_audio_info(file_path)
+        if info["channels"] is None:
+            return info  # a probe can fail once: ask again next time
         with self._lock:
             self.info_cache[key] = info
             self.info_cache.move_to_end(key)
@@ -1403,7 +1404,7 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
         wav = info.get("wav") or {}
         self._send_json(
             {
-                "warnings": wav.get("warnings", []),
+                "warnings": info["warnings"] + wav.get("warnings", []),
                 "bits_per_sample": wav.get("bits_per_sample"),
                 "name": info["name"],
                 "size": info["size"],
@@ -1717,11 +1718,8 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
         elif not cancel_event.is_set():
             self.server.put_cached_spec(cache_key, (bytes(assembled), *shape))
 
-    def _handle_export(self, path: str, query: dict) -> None:
-        file_path = self._existing_track("/api/export/", path)
-        if file_path is None:
-            return
-        info = self.server.get_audio_info(file_path)
+    def _parse_export_query(self, query: dict, info: dict) -> dict | None:
+        """Validated export settings, or None after answering 400."""
         dur = float(info.get("duration") or 0.0)
         try:
             raw_t0 = float(query.get("t0", ["0"])[0])
@@ -1738,10 +1736,30 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
             export_ch = _effective_channel_mode(query.get("ch", ["L+R"])[0], int(info.get("channels") or 2))
         except ValueError:
             self._send_json({"error": "Invalid export query parameters"}, status=HTTPStatus.BAD_REQUEST)
-            return
+            return None
         t0 = max(0.0, raw_t0)
-        t1 = max(t0 + 0.001, min(dur, raw_t1) if dur > 0 else raw_t1)
-        original = query.get("mode", [""])[0] == "original"
+        return {
+            "t0": t0,
+            "t1": max(t0 + 0.001, min(dur, raw_t1) if dur > 0 else raw_t1),
+            "original": query.get("mode", [""])[0] == "original",
+            "f0": f0,
+            "f1": f1,
+            "speed": max(0.25, min(2.0, raw_speed)),
+            "vol_pct": max(0.0, min(300.0, raw_vol)),
+            "denoise": denoise,
+            "eq_gains": [max(-12.0, min(12.0, g)) for g in raw_eq],
+            "ch_mode": export_ch,
+        }
+
+    def _handle_export(self, path: str, query: dict) -> None:
+        file_path = self._existing_track("/api/export/", path)
+        if file_path is None:
+            return
+        info = self.server.get_audio_info(file_path)
+        settings = self._parse_export_query(query, info)
+        if settings is None:
+            return
+        t0, t1, original = settings["t0"], settings["t1"], settings["original"]
         stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", file_path.stem).lower()
         span = f"{t0:.3f}-{t1:.3f}s"
 
@@ -1750,7 +1768,7 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
             header, offset, count = _original_wav_slice(file_path, wav, t0, t1)
             self._send_wav(f"{stem}_original_{span}.wav", file_path, offset, count, header)
             return
-        if not original and denoise > 0.001:
+        if not original and settings["denoise"] > 0.001:
             self._send_json(
                 {"error": "The server cannot apply denoise. Export a shorter selection or turn denoise off."},
                 status=HTTPStatus.BAD_REQUEST,
@@ -1759,30 +1777,36 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
         if not FFMPEG_BIN:
             self._send_json({"error": "Server export requires ffmpeg"}, status=HTTPStatus.SERVICE_UNAVAILABLE)
             return
+        if not original and info.get("channels", 2) is None:
+            self._send_json({"error": f"Cannot process: {UNKNOWN_CHANNELS}"}, status=HTTPStatus.SERVICE_UNAVAILABLE)
+            return
 
-        speed = max(0.25, min(2.0, raw_speed))
-        estimate = int((t1 - t0) / speed * int(info.get("sample_rate") or 48000) * int(info.get("channels") or 2) * 4)
+        estimate = int((t1 - t0) / settings["speed"] * int(info.get("sample_rate") or 48000) * int(info.get("channels") or 2) * 4)
         if shutil.disk_usage(tempfile.gettempdir()).free < estimate + (64 << 20):
             self._send_json({"error": "Not enough free disk space for this export"}, status=HTTPStatus.INSUFFICIENT_STORAGE)
             return
+        self._send_ffmpeg_export(file_path, info, settings, f"{stem}_{'original' if original else 'processed'}_{span}.wav")
 
+    def _send_ffmpeg_export(self, file_path: Path, info: dict, settings: dict, name: str) -> None:
+        t0, t1 = settings["t0"], settings["t1"]
         with tempfile.TemporaryDirectory(prefix="resonance_export_") as tmp:
             out_path = Path(tmp) / "export.wav"
-            if original:
+            if settings["original"]:
                 cmd = _build_original_ffmpeg_cmd(file_path, t0, t1, out_path)
-                name = f"{stem}_original_{span}.wav"
             else:
                 cmd = _build_accurate_ffmpeg_export_cmd(
-                    file_path, t0, t1, f0, f1, ch_mode=export_ch, speed=speed,
-                    vol_pct=max(0.0, min(300.0, raw_vol)),
-                    eq_gains=[max(-12.0, min(12.0, g)) for g in raw_eq],
+                    file_path, t0, t1, settings["f0"], settings["f1"], ch_mode=settings["ch_mode"],
+                    speed=settings["speed"], vol_pct=settings["vol_pct"], eq_gains=settings["eq_gains"],
                     out_path=str(out_path), src_sr=int(info.get("sample_rate") or 48000),
+                    channels=int(info.get("channels") or 2),
                 )
-                name = f"{stem}_processed_{span}.wav"
+            timeout = FFMPEG_TIMEOUT_BASE + (t1 - t0)
             try:
-                res = subprocess.run(cmd, capture_output=True, check=False)
+                res = subprocess.run(cmd, capture_output=True, check=False, timeout=timeout)
                 failed = res.returncode != 0 or not out_path.exists() or out_path.stat().st_size <= 44
                 detail = _sanitize_ffmpeg_stderr_tail(res.stderr) or f"ffmpeg exited with code {res.returncode}"
+            except subprocess.TimeoutExpired:
+                failed, detail = True, f"ffmpeg did not finish within {timeout:.0f} s"
             except OSError as exc:
                 failed, detail = True, _sanitize_ffmpeg_stderr_tail(str(exc))
             if failed:

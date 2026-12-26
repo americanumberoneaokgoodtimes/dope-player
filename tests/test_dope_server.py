@@ -626,10 +626,13 @@ class TestHttpServer(unittest.TestCase):
         self.assertEqual(len(truncated), 50)
         self.assertTrue(truncated.startswith("..."))
 
+        if not dope.FFPROBE_BIN:
+            self.skipTest("ffprobe not installed")
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             mp3_path = td_path / "broken.mp3"
-            mp3_path.write_bytes(b"corrupt")
+            # readable by ffprobe, so the request gets as far as the (mocked) decoder failing
+            mp3_path.write_bytes(_make_wav_bytes(bytes(32000), channels=2, sample_rate=8000, bits_per_sample=16))
             srv = dope.ResonanceHTTPServer(
                 ("127.0.0.1", 0),
                 dope.PlayerRequestHandler,
@@ -668,6 +671,7 @@ class TestHttpServer(unittest.TestCase):
                     args=["ffmpeg"], returncode=1, stdout=b"",
                     stderr=b"\x1b[31m/private/path/broken.mp3: Invalid audio\x1b[0m\n",
                 )
+                _req_srv("GET", "/api/info/0")  # probed before subprocess.run is replaced, as the player does
                 log_buf = io.StringIO()
                 with redirect_stdout(log_buf), patch.object(dope, "FFMPEG_BIN", "/usr/bin/ffmpeg"), patch.object(
                     dope.subprocess, "run", return_value=failed_export
@@ -746,9 +750,7 @@ global.window = {
     setSystemVolume: () => {},
     isUsingLocalPlaylist: () => false,
     setServerPlaylist: (tracks) => { playlistUpdates.push(tracks.length); },
-    loadExternalTrack: async (url, name, autoplay, idx, total, meta) => {
-      loadedCalls.push({ url, name, autoplay, idx, total, meta });
-    }
+    loadTrack: async (idx, autoplay) => { loadedCalls.push({ idx, autoplay }); }
   }
 };
 
@@ -775,28 +777,16 @@ new Function(bridgeJs)();
 (async () => {
   assert(typeof listeners.load === 'function', 'load listener missing');
   await listeners.load();
-  assert.strictEqual(typeof window.AndroidBridge.loadNextTrack, 'function');
-  assert.strictEqual(typeof window.AndroidBridge.loadPrevTrack, 'function');
+  // the page navigates its own playlist: the bridge only supplies it
+  assert.strictEqual(window.AndroidBridge.loadNextTrack, undefined);
+  assert.strictEqual(window.AndroidBridge.loadPrevTrack, undefined);
+  assert.strictEqual(window.AndroidBridge.loadTrackAt, undefined);
   assert.strictEqual(loadedCalls.length, 0);
 
   const ok = await window.AndroidBridge.reloadServerPlaylist(true);
   assert.strictEqual(ok, true);
-  assert.strictEqual(typeof window.AndroidBridge.loadNextTrack, 'function');
-  assert.strictEqual(typeof window.AndroidBridge.loadPrevTrack, 'function');
-  assert.strictEqual(loadedCalls.length, 1);
-  assert.strictEqual(loadedCalls[0].idx, 0);
-
-  window.AndroidBridge.loadNextTrack();
-  await new Promise((r) => setTimeout(r, 10));
-  assert.strictEqual(loadedCalls.length, 2);
-  assert.strictEqual(loadedCalls[1].idx, 1);
-  assert.strictEqual(loadedCalls[1].name, 'track1.wav');
-  assert.strictEqual(loadedCalls[1].autoplay, true);
-
-  window.AndroidBridge.loadPrevTrack();
-  await new Promise((r) => setTimeout(r, 10));
-  assert.strictEqual(loadedCalls.length, 3);
-  assert.strictEqual(loadedCalls[2].idx, 0);
+  assert.deepStrictEqual(playlistUpdates, [0, 2]);
+  assert.deepStrictEqual(loadedCalls, [{ idx: 0, autoplay: false }]);
   console.log('BRIDGE_RESCAN_OK');
 })().catch((err) => {
   console.error(err);
