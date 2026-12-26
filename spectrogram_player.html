@@ -1866,6 +1866,7 @@
         resampled: false,
         serverHashUrl: null,
         noDataRange: null,
+        noticeBeforeFailure: null,
         specFetchTimer: null,
         localWavRenderToken: 0,
 
@@ -3907,6 +3908,7 @@
       }
 
       function setDataNotice(message) {
+        if (!message) state.noticeBeforeFailure = null;
         els.badgeData.textContent = message || '';
         els.badgeData.classList.toggle('hidden', !message);
       }
@@ -4198,7 +4200,7 @@
         cache.fill(-160);
         Object.assign(state, {
           fftNyquist: sr * 0.5, specCols: cols, specBins: activeFftBins, specDbCache: cache,
-          specCacheT0: t0, specCacheT1: t1, specFilledCols: 0, noDataRange: null
+          specCacheT0: t0, specCacheT1: t1, specFilledCols: 0, noDataRange: null, specFailed: false
         });
         return cache;
       }
@@ -4348,8 +4350,9 @@ onmessage = async (e) => {
         const pool = getScanPool();
         if (pool) {
           let next = 0;
+          let failure = null;
           const lane = async (worker) => {
-            while (next < cols && !stale()) {
+            while (next < cols && !stale() && !failure) {
               const c = next++;
               const { job, transfer } = makeJob(c);
               const db = await new Promise((resolve, reject) => {
@@ -4357,17 +4360,15 @@ onmessage = async (e) => {
                 scanPending.set(id, { resolve, reject });
                 worker.postMessage({ id, job }, transfer || []);
               });
-              if (db && !stale()) onColumn(c, db);
+              if (db && !stale() && !failure) onColumn(c, db);
             }
           };
-          try {
-            /* two lanes each, so a worker never waits for this thread to hand it more */
-            await Promise.all(pool.flatMap((worker) => [lane(worker), lane(worker)]));
-            return;
-          } catch (err) {
-            console.warn('Background scan failed, continuing on the main thread:', err);
-            scanPool = false;
-          }
+          /* two lanes each, so a worker never waits for this thread to hand it more */
+          await Promise.all(pool.flatMap((worker) => [worker, worker]).map((worker) =>
+            lane(worker).catch((err) => { failure = failure || err; })));
+          if (!failure) return;
+          if (scanPool !== false) throw failure; /* the file could not be read; the workers are fine */
+          console.warn('Background scan failed, continuing on the main thread:', failure);
         }
         let sliceStart = performance.now();
         for (let c = 0; c < cols && !stale(); c++) {
@@ -4393,11 +4394,12 @@ onmessage = async (e) => {
           paintSpectrogramFromCache();
           lastPaint = performance.now();
         };
+        const scanned = new Uint8Array(cols); /* columns every frame of which has been read */
         for (const rough of preview ? [true, false] : [false]) {
-          const done = new Uint8Array(cols);
+          const done = rough ? new Uint8Array(cols) : scanned;
           let filled = 0;
           let count = 0;
-          await scanColumns(cols, (c) => {
+          const pass = scanColumns(cols, (c) => {
             const span = columnSpan(c, cols, t0, Math.max(0.005, t1 - t0), sr);
             return jobFor(span, rough ? previewStarts(span) : null);
           }, (c, db) => {
@@ -4411,11 +4413,21 @@ onmessage = async (e) => {
             /* a repaint costs far more than a column on a phone: show progress a few times a second */
             if (count < cols && performance.now() - lastPaint >= 400) paint();
           }, stale);
+          try {
+            await pass;
+          } catch (err) {
+            if (!stale()) showScanFailure(cache, scanned, bins, err);
+            return;
+          }
           if (stale()) return;
           if (rough) {
             state.specFilledCols = cols;
             paint();
           }
+        }
+        if (state.noticeBeforeFailure !== null) {
+          setDataNotice(state.noticeBeforeFailure);
+          state.noticeBeforeFailure = null;
         }
         state.specFilledCols = cols;
         state.speechDirty = true;
@@ -4424,6 +4436,23 @@ onmessage = async (e) => {
         state.colorDirty = true;
         paintSpectrogramFromCache();
         setSpecLoadProgress(1);
+      }
+
+      /* What was not read is unknown, not silent: hatch it, including columns that only had a preview */
+      function showScanFailure(cache, scanned, bins, err) {
+        console.warn('Spectrogram scan failed:', err);
+        for (let c = 0; c < scanned.length; c++) {
+          if (!scanned[c]) cache.fill(NaN, c * bins, (c + 1) * bins);
+        }
+        if (state.noticeBeforeFailure === null) state.noticeBeforeFailure = els.badgeData.textContent;
+        setDataNotice('NO DATA: the file could not be read. Open it again.');
+        state.specFilledCols = scanned.length;
+        state.specFailed = true; /* never keep this as the whole-track overview */
+        setSpecPreview(false);
+        state.speechDirty = true;
+        state.colorDirty = true;
+        paintSpectrogramFromCache();
+        setSpecLoadProgress(0);
       }
 
       function computeViewportFFTs(canvasCols) {
@@ -5392,7 +5421,7 @@ onmessage = async (e) => {
         const snap = snapshotActiveSpecLayer();
         if (!snap) return;
         state.prevSpecLayer = snap;
-        const coversTrack = !state.specPreview && snap.t0 <= 0.05 && snap.t1 >= state.duration * 0.96 && snap.filledCols >= snap.cols * 0.9;
+        const coversTrack = !state.specPreview && !state.specFailed && snap.t0 <= 0.05 && snap.t1 >= state.duration * 0.96 && snap.filledCols >= snap.cols * 0.9;
         if (coversTrack) {
           state.overviewSpecLayer = {
             ...snap,

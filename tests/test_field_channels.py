@@ -250,6 +250,31 @@ class TestBrowserChannels(TestPlayer):
             self.assertEqual(sidecar["source"]["name"], "first.wav", kind)
             self.assertEqual(sidecar["source"]["sha256"], hashlib.sha256(first).hexdigest(), kind)
 
+    def test_a_read_failure_during_a_scan_is_reported_not_left_scanning(self):
+        # a card pulled or a file rewritten while the player is looking at it
+        second = four_channel_wav(48000, 1)[44:]  # four channels: large enough to stream, quick to scan
+        path = self.root / "gone.wav"
+        head = bytearray(four_channel_wav(48000, 1)[:44])
+        head[4:8] = struct.pack("<I", 36 + len(second) * 280)
+        head[40:44] = struct.pack("<I", len(second) * 280)
+        with path.open("wb") as f:
+            f.write(head)
+            for _ in range(280):
+                f.write(second)
+        self.open()
+        self.page.set_default_timeout(120000)
+        _pick(self, path)
+        self.page.wait_for_selector("#badgeRate:not(.hidden)")
+        self.page.wait_for_function("() => document.getElementById('specLoadBar').style.width === '0%'")
+        self.page.wait_for_timeout(500)
+        path.unlink()
+        self.page.evaluate("document.getElementById('badgeZoomReset').click()")
+        self.page.wait_for_function(
+            "() => document.getElementById('badgeData').textContent.includes('NO DATA')", timeout=20000
+        )
+        self.assertTrue(self.page.locator("#badgeScan").is_hidden(), "still says it is scanning")
+        self.page.wait_for_function("() => document.getElementById('specLoadBar').style.width === '0%'")
+
     def test_truncated_local_file_is_flagged(self):
         self.open()
         blob = wav_bytes(tone(440, 8000, 2), 8000)

@@ -14,6 +14,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import sysconfig
 from typing import Callable
 
 
@@ -37,6 +38,12 @@ def _with_sudo(cmd: list[str]) -> list[str]:
     if hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo"):
         return ["sudo", *cmd]
     return cmd
+
+
+def is_externally_managed() -> bool:
+    """True when this Python refuses pip installs to protect the system (PEP 668)."""
+    in_venv = sys.prefix != sys.base_prefix
+    return not in_venv and os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED"))
 
 
 def build_install_commands(missing_names: list[str]) -> list[tuple[str, list[str]]]:
@@ -130,7 +137,7 @@ def prompt_and_install_dependencies(
         print(f"[DEPS] {label}: {' '.join(cmd)}")
         try:
             res = runner(cmd, check=False)
-            if res.returncode != 0 and cmd[1:4] == ["-m", "pip", "install"]:
+            if res.returncode != 0 and cmd[1:4] == ["-m", "pip", "install"] and is_externally_managed():
                 # A PEP 668 managed Python: overriding it can damage system tools, so ask separately
                 print("[DEPS] pip refused. A virtual environment is the safe choice:")
                 print("[DEPS]   python3 -m venv .venv && .venv/bin/pip install numpy")

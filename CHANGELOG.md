@@ -36,5 +36,7 @@
 - CLOCK DELAY control in the EQ panel lines the clock and playhead up with speaker or Bluetooth output.
 - Large streamed files are drawn with the isolated channel from the first view; before, the picture could show the L+R mix (or nothing, for L-R on a mono file) under another channel's label.
 - Faster spectrograms: a labelled preview of long views first, and the analysis runs on several cores in background workers. On the development phone, a full hour of 48 kHz stereo WAV finished in about 7 s instead of 22 s, with an identical picture.
+- A file that becomes unreadable mid-scan (card removed, file rewritten) is now hatched as NO DATA with a message, instead of staying on PREVIEW · SCANNING.
+- The dependency installer offers `--break-system-packages` only when this Python is system-managed, not after any pip failure.
 - Exports made from the built-in demo audio say so: `"synthetic": true` in the JSON record and SYNTHETIC DEMO on the PNG.
 - Spectrogram recompute repaints a few times a second instead of after every work slice (15 s to 5 s or less on the test phone).

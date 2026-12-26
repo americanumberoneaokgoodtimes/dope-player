@@ -62,9 +62,27 @@ class TestInstaller(unittest.TestCase):
             deps_installer, "check_missing_dependencies", return_value=[{"name": "numpy", "reason": "fft"}]
         ), patch.object(deps_installer.sys.stdin, "isatty", return_value=True), patch.dict(
             deps_installer.os.environ, {"PREFIX": ""}
-        ):
+        ), patch.object(deps_installer, "is_externally_managed", return_value=True):
             deps_installer.prompt_and_install_dependencies(input_fn=lambda _: next(answers), runner=runner)
         self.assertFalse(any("--break-system-packages" in cmd for cmd in ran), ran)
+        self.assertEqual(list(answers), [], "the override was not asked about")
+
+    def test_other_pip_failures_do_not_offer_to_override_system_protection(self):
+        asked = []
+
+        def answer(prompt):
+            asked.append(prompt)
+            return "y"
+
+        with patch.object(
+            deps_installer, "check_missing_dependencies", return_value=[{"name": "numpy", "reason": "fft"}]
+        ), patch.object(deps_installer.sys.stdin, "isatty", return_value=True), patch.dict(
+            deps_installer.os.environ, {"PREFIX": ""}
+        ), patch.object(deps_installer, "is_externally_managed", return_value=False):
+            deps_installer.prompt_and_install_dependencies(
+                input_fn=answer, runner=lambda cmd, check=False: subprocess.CompletedProcess(cmd, 1)
+            )  # offline, for example
+        self.assertEqual(len(asked), 1, asked)
 
 
 class TestDecoderFailsMidStream(unittest.TestCase):
