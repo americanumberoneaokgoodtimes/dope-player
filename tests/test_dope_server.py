@@ -674,7 +674,7 @@ class TestHttpServer(unittest.TestCase):
                 _req_srv("GET", "/api/info/0")  # probed before subprocess.run is replaced, as the player does
                 log_buf = io.StringIO()
                 with redirect_stdout(log_buf), patch.object(dope, "FFMPEG_BIN", "/usr/bin/ffmpeg"), patch.object(
-                    dope.subprocess, "run", return_value=failed_export
+                    dope.ResonanceHTTPServer, "run_ffmpeg", return_value=failed_export
                 ):
                     st_e, body_e = _req_srv("GET", "/api/export/0?t0=0&t1=1")
                 self.assertEqual(st_e, 500)

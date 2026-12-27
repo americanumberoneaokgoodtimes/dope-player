@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -117,6 +118,90 @@ class TestServerLeaks(unittest.TestCase):
         prepared[5].close()
         self.assertIsNotNone(made[0].proc.poll(), "ffmpeg is still running")
         self.assertTrue(made[0].errors.closed)
+
+
+def wait_until(check, seconds=5.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if check():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@unittest.skipIf(FFMPEG is None or os.name != "posix", "ffmpeg and POSIX needed")
+class TestServerExports(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        track = self.root / "a.flac"
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "sine=d=5", str(track)], check=True)
+        self.server = dope.ResonanceHTTPServer(("127.0.0.1", 0), dope.PlayerRequestHandler, HTML, [track])
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        # an export that writes its file and then takes half a minute
+        self.pidfile = self.root / "pid"
+        slow = lambda src, t0, t1, out: [
+            sys.executable, "-c",
+            "import os,sys,time; open(sys.argv[1],'wb').write(bytes(999)); "
+            "open(sys.argv[2],'w').write(str(os.getpid())); time.sleep(30)",
+            str(out), str(self.pidfile),
+        ]
+        patch = mock.patch.object(dope, "_build_original_ffmpeg_cmd", slow)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def start_export(self):
+        track_id = self.server.get_playlist_snapshot()[0][0]
+        client = socket.create_connection(self.server.server_address[:2])
+        client.sendall(f"GET /api/export/{track_id}?mode=original&t0=0&t1=1 HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+        self.assertTrue(wait_until(lambda: self.pidfile.exists() and self.pidfile.read_text()), "export did not start")
+        pid = int(self.pidfile.read_text())
+
+        def stop():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        self.addCleanup(stop)
+        return client, pid
+
+    @staticmethod
+    def running(pid):
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    def test_an_export_nobody_is_waiting_for_is_stopped(self):
+        client, pid = self.start_export()
+        client.close()
+        self.assertTrue(wait_until(lambda: not self.running(pid)), "the render went on after the client left")
+
+    def test_stopping_the_server_stops_exports_and_removes_their_files(self):
+        with mock.patch.object(tempfile, "tempdir", str(self.root)):
+            client, pid = self.start_export()
+            self.addCleanup(client.close)
+            self.server.shutdown()
+            self.server.server_close()
+            self.assertTrue(wait_until(lambda: not self.running(pid)), "ffmpeg outlived the server")
+            self.assertEqual(list(self.root.glob("resonance_*")), [])
+
+    def test_files_of_a_force_killed_server_are_removed_at_the_next_start(self):
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        dead = self.root / f"resonance_wav_{gone.pid}_abc"
+        alive = self.root / f"resonance_wav_{os.getpid()}_abc"
+        other = self.root / "resonance_notes"
+        for folder in (dead, alive, other):
+            folder.mkdir()
+            (folder / "x.wav").write_bytes(b"x")
+        with mock.patch.object(tempfile, "tempdir", str(self.root)):
+            dope.remove_stale_temp_dirs()
+        self.assertEqual([dead.exists(), alive.exists(), other.exists()], [False, True, True])
 
 
 @unittest.skipIf(sync_playwright is None, "playwright not installed")
@@ -242,6 +327,21 @@ class TestPageWork(unittest.TestCase):
         self.page.evaluate("window.heard = []")
         self.page.wait_for_timeout(500)
         self.assertAlmostEqual(self.page.evaluate(self.LISTEN)["hz"], 1500, delta=60)
+
+    def test_seeking_and_pausing_do_not_click(self):
+        self.open(self.TAP)
+        self.load("c.wav", wav_bytes(tone(440, 48000, 20), 48000))
+        self.page.wait_for_function("() => window.heard.length > 0")
+        at = self.seek_bar()
+        self.page.evaluate("window.heard = []")
+        for i in range(8):
+            self.page.mouse.click(*at(0.1 + 0.083 * i))
+            self.page.wait_for_timeout(170)
+        for _ in range(8):
+            self.page.keyboard.press("Space")
+            self.page.wait_for_timeout(170)
+        # a clean 440 Hz tone at this level steps 0.03 between samples
+        self.assertLess(self.page.evaluate(self.LISTEN)["step"], 0.1)
 
     def test_pausing_during_a_scrub_stops_the_sound(self):
         self.open(self.TAP)

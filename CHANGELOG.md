@@ -7,6 +7,10 @@
 - Player: a track that fails to decode slowly no longer replaces a newer one.
 - Player: source hashing runs in a worker; processed export frees its copies sooner (output is byte-identical).
 - Player: an idle player redraws 10 times a second, and the live map about 13, instead of every frame.
+- Player: play, pause and seek fade over 25 ms instead of cutting, so they no longer click.
+- Player: a processed export from memory no longer copies the selection first or builds the file as one array.
+- Server: a processed or original export is stopped when its client leaves, and when the server stops.
+- Server: temporary files of a force-killed server are removed at the next start.
 - Selection by dragging on the spectrogram is unchanged.
 - Added `tests/test_leaks_bottlenecks.py`.
 

@@ -213,6 +213,9 @@ const factoryCode = `
   function updateTimeUI() {}
   function updateTransportVisuals() {}
   function handleNaturalTrackEnd() {}
+  const SCRUB_LEAD_SEC = 0.03, SCRUB_FADE_SEC = 0.025;
+  function fadeInGain() {}
+  function fadeOutSource(source) { source.stop(); }
 
   ${channelModesCode}
   ${eqBandsCode}

@@ -3277,7 +3277,7 @@
         const prevSpeed = state.playbackSpeed;
         if (audioCtx && !state.isStreamMode && state.isPlaying && state.bufferSource) {
           state.playbackStartOffset = getLiveCurrentTime(0);
-          state.playbackStartCtxTime = audioCtx.currentTime;
+          state.playbackStartCtxTime = Math.max(audioCtx.currentTime, state.playbackStartCtxTime);
           state.playbackSpeed = newSpeed;
           if (typeof state.bufferSource.playbackRate.setValueAtTime === 'function') {
             state.bufferSource.playbackRate.setValueAtTime(newSpeed, audioCtx.currentTime);
@@ -3378,7 +3378,8 @@
       function reanchorPlaybackClock() {
         if (!audioCtx || state.isStreamMode || !state.isPlaying || !state.bufferSource) return;
         state.playbackStartOffset = getLiveCurrentTime(0);
-        state.playbackStartCtxTime = audioCtx.currentTime;
+        /* a source is scheduled slightly ahead: the clock must not start before it does */
+        state.playbackStartCtxTime = Math.max(audioCtx.currentTime, state.playbackStartCtxTime);
       }
 
       async function initAudioWorklets() {
@@ -3580,9 +3581,12 @@
         if (state.bufferSource) {
           try {
             state.bufferSource.onended = null;
-            state.bufferSource.stop();
-            state.bufferSource.disconnect();
-          } catch (_) {}
+            /* a few milliseconds of fade: cutting a waveform mid-cycle is a click */
+            fadeOutSource(state.bufferSource, state.bufferGain,
+              Math.max(audioCtx.currentTime + SCRUB_LEAD_SEC, state.fadeBusyUntil || 0));
+          } catch (_) {
+            try { state.bufferSource.stop(); state.bufferSource.disconnect(); } catch (__) {}
+          }
           state.bufferSource = null;
         }
         if (els.streamAudio && !els.streamAudio.paused) {
@@ -3590,7 +3594,7 @@
         }
       }
 
-      async function startPlayback(offsetSec = 0, fadeIn = false) {
+      async function startPlayback(offsetSec = 0) {
         if (!state.isStreamMode && !state.audioBuffer) return;
         stopSourceNode();
         const myToken = ++state.playbackToken;
@@ -3656,11 +3660,9 @@
         src.buffer = state.audioBuffer;
         src.playbackRate.value = state.playbackSpeed;
         const srcGain = audioCtx.createGain();
-        const startAt = fadeIn ? audioCtx.currentTime + SCRUB_LEAD_SEC : 0;
-        if (fadeIn) {
-          fadeInGain(srcGain, startAt);
-          state.fadeBusyUntil = startAt + SCRUB_FADE_SEC;
-        }
+        const startAt = audioCtx.currentTime + SCRUB_LEAD_SEC; /* the old source fades out as this one fades in */
+        fadeInGain(srcGain, startAt);
+        state.fadeBusyUntil = startAt + SCRUB_FADE_SEC;
         src.connect(srcGain);
         routeSource(srcGain, chStereoIn);
 
@@ -3686,7 +3688,7 @@
         src.start(startAt, startPos);
         state.bufferSource = src;
         state.bufferGain = srcGain;
-        state.playbackStartCtxTime = audioCtx.currentTime;
+        state.playbackStartCtxTime = startAt;
         state.playbackStartOffset = startPos;
         state.currentTime = startPos;
         state.isPlaying = true;
@@ -4785,7 +4787,8 @@ onmessage = async (e) => {
           const a = Math.max(0, Math.round(t0 * sr));
           const b = Math.min(buf.length, Math.max(a + 1, Math.round(t1 * sr)));
           const channels = [];
-          for (let c = 0; c < buf.numberOfChannels; c++) channels.push(new Float32Array(buf.getChannelData(c).subarray(a, b)));
+          /* views, not copies: rendering only reads them */
+          for (let c = 0; c < buf.numberOfChannels; c++) channels.push(buf.getChannelData(c).subarray(a, b));
           return { channels, sr };
         }
         const sr = source.sampleRate || state.sampleRate;
@@ -4805,10 +4808,10 @@ onmessage = async (e) => {
 
       function encodeWav24(L, R, sr) {
         const frames = L.length;
-        const bytes = new Uint8Array(44 + frames * 6);
+        const bytes = new Uint8Array(44);
         const dv = new DataView(bytes.buffer);
         bytes.set([82, 73, 70, 70], 0);
-        dv.setUint32(4, bytes.length - 8, true);
+        dv.setUint32(4, 36 + frames * 6, true);
         bytes.set([87, 65, 86, 69, 102, 109, 116, 32], 8);
         dv.setUint32(16, 16, true);
         dv.setUint16(20, 1, true);
@@ -4819,16 +4822,25 @@ onmessage = async (e) => {
         dv.setUint16(34, 24, true);
         bytes.set([100, 97, 116, 97], 36);
         dv.setUint32(40, frames * 6, true);
-        let pos = 44;
-        for (let i = 0; i < frames; i++) {
-          for (const s of [L[i], R[i]]) {
-            const v = Math.max(-8388608, Math.min(8388607, Math.round(s * 8388608)));
-            bytes[pos++] = v & 255;
-            bytes[pos++] = (v >> 8) & 255;
-            bytes[pos++] = (v >> 16) & 255;
+        /* in pieces, so a long export is never one more array the size of the file */
+        const parts = [bytes];
+        const PIECE = 262144;
+        for (let from = 0; from < frames; from += PIECE) {
+          const to = Math.min(frames, from + PIECE);
+          const piece = new Uint8Array((to - from) * 6);
+          let pos = 0;
+          for (let i = from; i < to; i++) {
+            for (let ch = 0; ch < 2; ch++) {
+              const s = ch ? R[i] : L[i];
+              const v = Math.max(-8388608, Math.min(8388607, Math.round(s * 8388608)));
+              piece[pos++] = v & 255;
+              piece[pos++] = (v >> 8) & 255;
+              piece[pos++] = (v >> 16) & 255;
+            }
           }
+          parts.push(new Blob([piece]));
         }
-        return new Blob([bytes], { type: 'audio/wav' });
+        return new Blob(parts, { type: 'audio/wav' });
       }
 
       async function renderProcessedSegment(segment, roi, processing) {
@@ -8044,7 +8056,7 @@ onmessage = async (e) => {
           return;
         }
         if (state.isStreamMode && streamDuck) fadeStream(1);
-        await startPlayback(target, true);
+        await startPlayback(target);
       }
 
       function updateTimeUI() {

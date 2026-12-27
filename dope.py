@@ -30,6 +30,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -129,6 +130,24 @@ def _sanitize_ffmpeg_stderr_tail(
             return "..." + joined[-(max_chars - 3) :]
         return joined[-max_chars:]
     return joined
+
+
+def remove_stale_temp_dirs() -> None:
+    """Delete what a force-killed server could not: folders named for a process that is gone."""
+    if os.name != "posix":
+        return
+    for folder in Path(tempfile.gettempdir()).glob("resonance_*"):
+        match = re.match(r"resonance_(?:wav|tls)_(\d+)_", folder.name)
+        if not match:
+            continue
+        try:
+            if folder.lstat().st_uid != os.getuid():
+                continue
+            os.kill(int(match.group(1)), 0)
+        except ProcessLookupError:
+            shutil.rmtree(folder, ignore_errors=True)
+        except (OSError, OverflowError):
+            pass
 
 
 def _natural_sort_key(text: str) -> list:
@@ -1164,6 +1183,8 @@ class ResonanceHTTPServer(ThreadingMixIn, HTTPServer):
         self._transcode_lock = threading.Lock()  # guards the folder and the per-file locks
         self._transcode_locks: dict[str, threading.Lock] = {}
         self._transcode_dir: Path | None = None
+        self._renders: set[subprocess.Popen] = set()  # ffmpeg runs to stop with the server
+        self._closing = False
         self.html_path = html_path
         self.audio_dir = audio_dir
         self.recursive = recursive
@@ -1194,18 +1215,61 @@ class ResonanceHTTPServer(ThreadingMixIn, HTTPServer):
     def server_close(self):
         super().server_close()
         # the base class calls this when binding fails, before our attributes exist
-        if getattr(self, "_transcode_dir", None) is not None:
+        if not hasattr(self, "_renders"):
+            return
+        with self._transcode_lock:
+            self._closing = True
+            renders = list(self._renders)
+        for proc in renders:
+            proc.kill()
+            proc.wait()
+        if self._transcode_dir is not None:
             shutil.rmtree(self._transcode_dir, ignore_errors=True)
+
+    def work_dir(self) -> Path:
+        """The folder for everything this server writes; removed when it closes."""
+        with self._transcode_lock:
+            if self._transcode_dir is None:
+                self._transcode_dir = Path(tempfile.mkdtemp(prefix=f"resonance_wav_{os.getpid()}_"))
+            return self._transcode_dir
+
+    def run_ffmpeg(self, cmd: list[str], timeout: float, abandoned=None) -> subprocess.CompletedProcess | None:
+        """
+        subprocess.run that also stops the render when the server closes or when
+        abandoned() says nobody is waiting for it. Returns None in those cases.
+        """
+        with self._transcode_lock:
+            if self._closing:
+                return None
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self._renders.add(proc)
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                try:
+                    out, err = proc.communicate(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(cmd, timeout) from None
+                    if abandoned is not None and abandoned():
+                        return None
+            return None if self._closing else subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+            with self._transcode_lock:
+                self._renders.discard(proc)
 
     def transcoded_wav(self, file_path: Path) -> Path | None:
         """A seekable WAV copy of a file the browser cannot decode."""
         stat = file_path.stat()
         key = hashlib.sha1(f"{file_path}|{stat.st_mtime_ns}|{stat.st_size}".encode()).hexdigest()
+        folder = self.work_dir()
         with self._transcode_lock:
-            if self._transcode_dir is None:
-                self._transcode_dir = Path(tempfile.mkdtemp(prefix="resonance_wav_"))
-            target = self._transcode_dir / f"{key}.wav"
-            partial = self._transcode_dir / f"{key}.partial.wav"
+            target = folder / f"{key}.wav"
+            partial = folder / f"{key}.partial.wav"
             file_lock = self._transcode_locks.setdefault(key, threading.Lock())
         with file_lock:
             if target.exists():
@@ -1220,11 +1284,14 @@ class ResonanceHTTPServer(ThreadingMixIn, HTTPServer):
                     return None
                 timeout = FFMPEG_TIMEOUT_BASE + seconds
                 try:
-                    res = subprocess.run(
+                    # not tied to one client: the player asks again for every range it reads
+                    res = self.run_ffmpeg(
                         [FFMPEG_BIN, "-v", "error", "-y", "-i", str(file_path), "-vn",
                          "-c:a", "pcm_s24le", "-rf64", "auto", str(partial)],
-                        capture_output=True, check=False, timeout=timeout,
+                        timeout,
                     )
+                    if res is None:
+                        return None
                     detail = _sanitize_ffmpeg_stderr_tail(res.stderr) if res.returncode != 0 else None
                 except subprocess.TimeoutExpired:
                     detail = f"ffmpeg did not finish within {timeout:.0f} s"
@@ -1856,9 +1923,17 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_ffmpeg_export(file_path, info, settings, f"{stem}_{'original' if original else 'processed'}_{span}.wav")
 
+    def _client_left(self) -> bool:
+        """True when the other end has closed. Where the system cannot tell, False."""
+        if not hasattr(select, "POLLRDHUP"):
+            return False
+        poller = select.poll()
+        poller.register(self.connection, select.POLLRDHUP)
+        return any(events & (select.POLLRDHUP | select.POLLHUP | select.POLLERR) for _, events in poller.poll(0))
+
     def _send_ffmpeg_export(self, file_path: Path, info: dict, settings: dict, name: str) -> None:
         t0, t1 = settings["t0"], settings["t1"]
-        with tempfile.TemporaryDirectory(prefix="resonance_export_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="export_", dir=self.server.work_dir()) as tmp:
             out_path = Path(tmp) / "export.wav"
             if settings["original"]:
                 cmd = _build_original_ffmpeg_cmd(file_path, t0, t1, out_path)
@@ -1871,7 +1946,10 @@ class PlayerRequestHandler(BaseHTTPRequestHandler):
                 )
             timeout = FFMPEG_TIMEOUT_BASE + (t1 - t0)
             try:
-                res = subprocess.run(cmd, capture_output=True, check=False, timeout=timeout)
+                res = self.server.run_ffmpeg(cmd, timeout, abandoned=self._client_left)
+                if res is None:
+                    self.close_connection = True
+                    return
                 failed = res.returncode != 0 or not out_path.exists() or out_path.stat().st_size <= 44
                 detail = _sanitize_ffmpeg_stderr_tail(res.stderr) or f"ffmpeg exited with code {res.returncode}"
             except subprocess.TimeoutExpired:
@@ -1965,7 +2043,7 @@ def create_temp_ssl_context() -> ssl.SSLContext | None:
     if not openssl:
         print("[WARN] --https requested, but 'openssl' was not found on PATH. Falling back to HTTP.")
         return None
-    tmpdir = Path(tempfile.mkdtemp(prefix="resonance_tls_"))
+    tmpdir = Path(tempfile.mkdtemp(prefix=f"resonance_tls_{os.getpid()}_"))
     atexit.register(shutil.rmtree, tmpdir, True)
     cert_file = tmpdir / "cert.pem"
     key_file = tmpdir / "key.pem"
@@ -2045,6 +2123,7 @@ def main() -> None:
         if res.get("installed_any"):
             refresh_runtime_dependencies()
 
+    remove_stale_temp_dirs()
     script_dir = Path(__file__).resolve().parent
     html_path = Path(args.html).resolve() if args.html else (script_dir / "spectrogram_player.html")
     if not html_path.exists():
