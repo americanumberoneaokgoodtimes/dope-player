@@ -168,27 +168,116 @@ class TestPageWork(unittest.TestCase):
         self.page.wait_for_function("() => document.getElementById('badgeLoading').classList.contains('hidden')")
         self.page.wait_for_timeout(500)
 
-    def test_dragging_the_seek_bar_does_not_restart_the_sound_on_every_movement(self):
-        self.open(
-            "window.starts = 0; const s = AudioBufferSourceNode.prototype.start;"
-            "AudioBufferSourceNode.prototype.start = function (...a) { window.starts++; return s.apply(this, a); };"
-        )
-        self.load("t.wav", wav_bytes(tone(440, 8000, 20), 8000))
+    # records what reaches the speakers
+    TAP = """
+      window.heard = []; window.starts = 0;
+      const start = AudioBufferSourceNode.prototype.start;
+      AudioBufferSourceNode.prototype.start = function (...a) { window.starts++; return start.apply(this, a); };
+      const connect = AudioNode.prototype.connect;
+      let tapped = false;
+      AudioNode.prototype.connect = function (to, ...a) {
+        const result = connect.call(this, to, ...a);
+        if (to instanceof AudioDestinationNode && !(this.context instanceof OfflineAudioContext) && !tapped) {
+          tapped = true;
+          const ctx = this.context, source = this;
+          const code = "registerProcessor('tap', class extends AudioWorkletProcessor { process(i) {"
+            + " this.port.postMessage(i[0][0] ? i[0][0].slice() : new Float32Array(128)); return true; } })";
+          ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: 'application/javascript' }))).then(() => {
+            const node = new AudioWorkletNode(ctx, 'tap');
+            node.port.onmessage = (e) => window.heard.push(e.data);
+            connect.call(source, node);
+            connect.call(node, ctx.destination); /* its own output is silent */
+            window.rate = ctx.sampleRate;
+          });
+        }
+        return result;
+      };
+    """
+
+    # pitch from zero crossings, the largest step between samples, and how much was silent
+    LISTEN = """() => {
+      const x = window.heard.flatMap((b) => Array.from(b));
+      let crossings = 0, step = 0, quiet = 0;
+      for (let i = 1; i < x.length; i++) {
+        if (x[i - 1] < 0 && x[i] >= 0) crossings++;
+        step = Math.max(step, Math.abs(x[i] - x[i - 1]));
+      }
+      for (let s = 0; s + 480 <= x.length; s += 480) if (Math.max(...x.slice(s, s + 480).map(Math.abs)) < 0.02) quiet++;
+      return { hz: crossings * window.rate / x.length, step, quiet: quiet / Math.floor(x.length / 480) };
+    }"""
+
+    def seek_bar(self):
         box = self.page.locator("#scrubber").bounding_box()
-        y = box["y"] + box["height"] / 2
-        before = self.page.evaluate("window.starts")
-        self.page.mouse.move(box["x"] + box["width"] * 0.1, y)
+        return lambda f: (box["x"] + box["width"] * f, box["y"] + box["height"] / 2)
+
+    def test_scrubbing_is_heard_without_chopping(self):
+        self.open(self.TAP)
+        # low tone in the first half, high tone in the second
+        self.load("s.wav", wav_bytes(tone(440, 48000, 10) + tone(1500, 48000, 10), 48000))
+        self.page.wait_for_function("() => window.heard.length > 0")
+        at = self.seek_bar()
+        self.page.mouse.move(*at(0.1))
         self.page.mouse.down()
-        for i in range(30):
-            self.page.mouse.move(box["x"] + box["width"] * (0.1 + 0.02 * i), y)
-            self.page.wait_for_timeout(16)
-        during = self.page.locator("#timeDisplay").text_content().strip("() \n")
+        self.page.wait_for_timeout(300)
+        self.page.evaluate("() => { window.heard = []; window.starts = 0; }")
+        began = time.monotonic()
+        for i in range(40):
+            self.page.mouse.move(*at(0.1 + 0.015 * i))
+            self.page.wait_for_timeout(25)
+        moving = self.page.evaluate(self.LISTEN)
+        starts, took = self.page.evaluate("window.starts"), time.monotonic() - began
+        self.assertLess(moving["step"], 0.13, "a hard cut is a click")  # a clean 1500 Hz tone steps 0.1
+        self.assertLess(moving["quiet"], 0.05, "the sound dropped out")
+        self.assertGreater(starts, 3, "nothing was heard from the new positions")
+        self.assertLessEqual(starts, took / 0.09 + 3, "restarted too often to hear")
+        # held still in the second half: that is what plays, and it keeps playing
+        self.page.wait_for_timeout(300)
+        self.page.evaluate("window.heard = []")
+        self.page.wait_for_timeout(600)
+        held = self.page.evaluate(self.LISTEN)
+        self.assertAlmostEqual(held["hz"], 1500, delta=60)
+        self.assertLess(held["quiet"], 0.05)
         self.page.mouse.up()
+        self.page.wait_for_timeout(300)
+        self.page.evaluate("window.heard = []")
+        self.page.wait_for_timeout(500)
+        self.assertAlmostEqual(self.page.evaluate(self.LISTEN)["hz"], 1500, delta=60)
+
+    def test_pausing_during_a_scrub_stops_the_sound(self):
+        self.open(self.TAP)
+        self.load("p.wav", wav_bytes(tone(440, 48000, 20), 48000))
+        at = self.seek_bar()
+        self.page.mouse.move(*at(0.1))
+        self.page.mouse.down()
+        self.page.mouse.move(*at(0.5), steps=5)
+        self.page.wait_for_timeout(200)
+        self.page.keyboard.press("Space")
+        self.page.wait_for_timeout(300)
+        self.page.evaluate("window.heard = []")
         self.page.wait_for_timeout(400)
-        self.assertLessEqual(self.page.evaluate("window.starts") - before, 2)
-        self.assertGreater(float(during.split(":")[2]), 12, "the clock did not follow the finger")
-        after = float(self.page.locator("#timeDisplay").text_content().strip("() \n").split(":")[2])
-        self.assertAlmostEqual(after, 0.68 * 20 + 0.4, delta=0.7)
+        self.assertGreater(self.page.evaluate(self.LISTEN)["quiet"], 0.95)
+        self.page.mouse.up()
+
+    def test_a_streamed_file_is_audible_again_after_scrubbing(self):
+        self.open(self.TAP)
+        blob = wav_bytes(tone(1000, 8000, 30), 8000)
+        self.page.route("**/fake/audio**", lambda r: r.fulfill(status=200, body=blob, content_type="audio/x-unknown"))
+        self.page.evaluate(
+            "() => window.PlayerAPI.loadExternalTrack('/fake/audio', 'live.mp3', true, null, null, {forceStream: true})"
+        )
+        self.page.wait_for_selector("#badgeData:not(.hidden)")
+        self.page.wait_for_timeout(800)
+        at = self.seek_bar()
+        self.page.mouse.move(*at(0.1))
+        self.page.mouse.down()
+        for i in range(20):
+            self.page.mouse.move(*at(0.1 + 0.02 * i))
+            self.page.wait_for_timeout(40)
+        self.page.mouse.up()
+        self.page.wait_for_timeout(500)
+        self.page.evaluate("window.heard = []")
+        self.page.wait_for_timeout(500)
+        self.assertLess(self.page.evaluate(self.LISTEN)["quiet"], 0.05)
 
     def count_calls(self, method):
         return self.page.evaluate(

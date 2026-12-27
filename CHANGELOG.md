@@ -3,7 +3,7 @@
 - Server: converted WAV copies are limited to 4 GB (the two newest are always kept), and a conversion that would not fit on disk is refused.
 - Server: one stall watchdog per decode instead of a new thread for every 64 KB.
 - Server: a spectrogram stream dropped before its first byte now stops ffmpeg at once.
-- Player: dragging the seek bar now seeks once on release, so the sound is not chopped.
+- Player: dragging the seek bar is heard as before, but smoothly: each jump is a 25 ms crossfade, at most about every 90 ms, and holding still plays on from that spot.
 - Player: a track that fails to decode slowly no longer replaces a newer one.
 - Player: source hashing runs in a worker; processed export frees its copies sooner (output is byte-identical).
 - Player: an idle player redraws 10 times a second, and the live map about 13, instead of every frame.

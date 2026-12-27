@@ -2366,6 +2366,7 @@
        * ========================================================================= */
       let audioCtx = null;
       let mediaElSource = null;
+      let streamDuck = null;
       let preFilterAnalyser = null;
       let preFilterFreqDb = null;
       let chStereoIn = null, chSplitter = null, chGainLL = null, chGainRL = null, chGainLR = null, chGainRR = null, chMerger = null;
@@ -3236,7 +3237,7 @@
 
       function routeSources() {
         if (!audioCtx || !chStereoIn) return;
-        for (const source of [state.bufferSource, mediaElSource]) {
+        for (const source of [state.bufferSource && state.bufferGain, streamDuck]) {
           if (source) routeSource(source, chStereoIn);
         }
       }
@@ -3485,11 +3486,13 @@
         meterDataR = new Float32Array(analyserR.fftSize);
 
         mediaElSource = audioCtx.createMediaElementSource(els.streamAudio);
+        streamDuck = audioCtx.createGain(); /* dips around a scrub jump, which a media element cannot crossfade */
+        mediaElSource.connect(streamDuck);
         preFilterAnalyser = audioCtx.createAnalyser();
         preFilterAnalyser.fftSize = activeFftSize;
         preFilterAnalyser.smoothingTimeConstant = 0.25;
         preFilterFreqDb = new Float32Array(preFilterAnalyser.frequencyBinCount);
-        routeSource(mediaElSource, chStereoIn);
+        routeSource(streamDuck, chStereoIn);
         chMerger.connect(hp1);
         chMerger.connect(preFilterAnalyser);
 
@@ -3570,6 +3573,10 @@
 
       function stopSourceNode() {
         state.playbackToken++;
+        if (state.scrubSource) {
+          try { state.scrubSource.stop(); } catch (_) {}
+          state.scrubSource = null;
+        }
         if (state.bufferSource) {
           try {
             state.bufferSource.onended = null;
@@ -3583,7 +3590,7 @@
         }
       }
 
-      async function startPlayback(offsetSec = 0) {
+      async function startPlayback(offsetSec = 0, fadeIn = false) {
         if (!state.isStreamMode && !state.audioBuffer) return;
         stopSourceNode();
         const myToken = ++state.playbackToken;
@@ -3648,7 +3655,14 @@
         const src = audioCtx.createBufferSource();
         src.buffer = state.audioBuffer;
         src.playbackRate.value = state.playbackSpeed;
-        routeSource(src, chStereoIn);
+        const srcGain = audioCtx.createGain();
+        const startAt = fadeIn ? audioCtx.currentTime + SCRUB_LEAD_SEC : 0;
+        if (fadeIn) {
+          fadeInGain(srcGain, startAt);
+          state.fadeBusyUntil = startAt + SCRUB_FADE_SEC;
+        }
+        src.connect(srcGain);
+        routeSource(srcGain, chStereoIn);
 
         if (sel) {
           const selT0 = Math.max(0, sel.t0);
@@ -3669,8 +3683,9 @@
           handleNaturalTrackEnd();
         };
 
-        src.start(0, startPos);
+        src.start(startAt, startPos);
         state.bufferSource = src;
+        state.bufferGain = srcGain;
         state.playbackStartCtxTime = audioCtx.currentTime;
         state.playbackStartOffset = startPos;
         state.currentTime = startPos;
@@ -3705,6 +3720,7 @@
 
       /* Time of the sound now being heard. Pass latency 0 for the source read position. */
       function getLiveCurrentTime(latency = getPipelineLatencySec() + (state.outputDelayMs || 0) / 1000) {
+        if (state.scrubTime != null) return state.scrubTime; /* while dragging, the finger is the playhead */
         if (state.isStreamMode) {
           if (!els.streamAudio) return state.currentTime;
           if (els.streamAudio.seeking) return state.currentTime;
@@ -5386,6 +5402,9 @@ onmessage = async (e) => {
         clearTimeout(state.specFetchTimer);
         clearTimeout(state.fftDebounceTimer);
         state.scrubTime = null;
+        clearTimeout(state.scrubTimer);
+        state.scrubTimer = null;
+        if (streamDuck) streamDuck.gain.value = 1;
         state.localWavRenderToken++;
         state.inMemRenderToken++;
         setSpecPreview(false);
@@ -6753,12 +6772,12 @@ onmessage = async (e) => {
             state.colorDirty = true;
           }
           if (state.isPlaying && dragging) {
-            /* restarting on every movement chops the sound: seek once, on release */
-            state.scrubTime = targetT;
+            scrubTo(targetT);
             updateTimeUI();
           } else if (state.isPlaying) {
             startPlayback(targetT);
           } else {
+            state.scrubTime = null;
             state.currentTime = targetT;
             if (state.isStreamMode && els.streamAudio) {
               try { els.streamAudio.currentTime = targetT; } catch (_) {}
@@ -6766,16 +6785,7 @@ onmessage = async (e) => {
             updateTimeUI();
           }
         };
-        els.scrubber.addEventListener('lostpointercapture', () => {
-          const target = state.scrubTime;
-          if (target == null) return;
-          state.scrubTime = null;
-          if (state.isPlaying) startPlayback(target);
-          else {
-            state.currentTime = target;
-            updateTimeUI();
-          }
-        });
+        els.scrubber.addEventListener('lostpointercapture', endScrub);
         els.scrubber.addEventListener('pointerdown', (e) => {
           e.preventDefault();
           els.scrubber.setPointerCapture(e.pointerId);
@@ -7943,8 +7953,102 @@ onmessage = async (e) => {
         }
       }
 
+      /* Audible scrubbing: each jump crossfades into the new place, and between jumps the sound plays on */
+      const SCRUB_STEP_MS = 90;
+      const SCRUB_FADE_SEC = 0.025;
+      const SCRUB_LEAD_SEC = 0.03; /* a fade scheduled too close to now is already under way when it is heard */
+
+      /* Every buffer source has its own gain from the start: fading never rewires a sounding source.
+         Both sides of a crossfade are scheduled on the audio clock, a little ahead of it. */
+      function fadeOutSource(source, gain, at) {
+        gain.gain.setValueAtTime(1, at); /* without this the ramp starts at the previous event and jumps */
+        gain.gain.linearRampToValueAtTime(0, at + SCRUB_FADE_SEC);
+        source.onended = () => gain.disconnect();
+        source.stop(at + SCRUB_FADE_SEC);
+      }
+
+      function fadeInGain(gain, at) {
+        gain.gain.value = 0;
+        gain.gain.setValueAtTime(0, at);
+        gain.gain.linearRampToValueAtTime(1, at + SCRUB_FADE_SEC);
+      }
+
+      function fadeStream(level) {
+        streamDuck.gain.setTargetAtTime(level, audioCtx.currentTime, SCRUB_FADE_SEC / 4);
+      }
+
+      function scrubJump() {
+        const target = state.scrubTime;
+        if (!audioCtx) return;
+        const at = audioCtx.currentTime + SCRUB_LEAD_SEC;
+        /* never fade a source that is still fading in: the next step tries again */
+        if (!state.isStreamMode && at < (state.fadeBusyUntil || 0)) return;
+        state.scrubPlayed = target;
+        if (state.isStreamMode) {
+          fadeStream(0);
+          setTimeout(() => {
+            const back = () => fadeStream(1);
+            els.streamAudio.addEventListener('seeked', back, { once: true });
+            setTimeout(back, 200); /* no event when the position did not move */
+            els.streamAudio.currentTime = target;
+          }, SCRUB_FADE_SEC * 1000);
+          return;
+        }
+        if (!state.audioBuffer) return;
+        state.fadeBusyUntil = at + SCRUB_FADE_SEC;
+        if (state.scrubSource) {
+          fadeOutSource(state.scrubSource, state.scrubGain, at);
+        } else if (state.bufferSource) {
+          state.playbackToken++; /* its end must not advance the playlist */
+          fadeOutSource(state.bufferSource, state.bufferGain, at);
+          state.bufferSource = null;
+        }
+        const source = audioCtx.createBufferSource();
+        source.buffer = state.audioBuffer;
+        source.playbackRate.value = state.playbackSpeed;
+        const gain = audioCtx.createGain();
+        fadeInGain(gain, at);
+        source.connect(gain);
+        routeSource(gain, chStereoIn);
+        source.start(at, Math.max(0, Math.min(target, state.duration - 0.005)));
+        state.scrubSource = source;
+        state.scrubGain = gain;
+      }
+
+      /* Jumps at once, then at most once per step while the finger keeps moving */
+      function scrubTo(target) {
+        state.scrubTime = target;
+        if (state.scrubTimer) return;
+        scrubJump();
+        state.scrubTimer = setTimeout(() => {
+          state.scrubTimer = null;
+          if (state.scrubTime != null && Math.abs(state.scrubTime - state.scrubPlayed) > 0.02) scrubTo(state.scrubTime);
+        }, SCRUB_STEP_MS);
+      }
+
+      /* The finger lifted: carry on from there */
+      async function endScrub() {
+        const target = state.scrubTime;
+        if (target == null) return;
+        clearTimeout(state.scrubTimer);
+        state.scrubTimer = null;
+        state.scrubTime = null;
+        if (state.scrubSource) {
+          fadeOutSource(state.scrubSource, state.scrubGain,
+            Math.max(audioCtx.currentTime + SCRUB_LEAD_SEC, state.fadeBusyUntil || 0));
+        }
+        state.scrubSource = null;
+        if (!state.isPlaying) {
+          state.currentTime = target;
+          updateTimeUI();
+          return;
+        }
+        if (state.isStreamMode && streamDuck) fadeStream(1);
+        await startPlayback(target, true);
+      }
+
       function updateTimeUI() {
-        const t = state.scrubTime ?? getLiveCurrentTime(); /* while dragging, show where the finger is */
+        const t = getLiveCurrentTime();
         els.timeDisplay.textContent = formatTimecode(t);
         const pct = Math.max(0, Math.min(100, (t / Math.max(0.001, state.duration)) * 100));
         els.scrubberFill.style.width = `${pct}%`;
