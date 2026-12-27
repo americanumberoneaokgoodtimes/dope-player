@@ -4022,6 +4022,7 @@
         try {
           decoded = await decodeAtSourceRate(arrayBuf, head.sr);
         } catch (_) {
+          if (token !== state.loadToken) return null; /* a newer track was picked while this one failed */
           return stream();
         }
         if (token !== state.loadToken) return null;
@@ -4592,7 +4593,40 @@ onmessage = async (e) => {
         };
       }
 
+      /* Hashing runs in its own worker: gigabytes on the page thread would freeze the player */
+      function sha256InWorker(blob) {
+        const source = `const SHA256_K = new Uint32Array([${SHA256_K.join(',')}]);
+${String(createSha256)}
+onmessage = async (e) => {
+  try {
+    const hash = createSha256();
+    for (let off = 0; off < e.data.size; off += 4194304) {
+      hash.update(new Uint8Array(await e.data.slice(off, off + 4194304).arrayBuffer()));
+    }
+    postMessage({ hex: hash.hex() });
+  } catch (err) {
+    postMessage({ error: String(err) });
+  }
+};`;
+        const url = URL.createObjectURL(new Blob([source], { type: 'application/javascript' }));
+        let worker = null;
+        return new Promise((resolve, reject) => {
+          worker = new Worker(url);
+          worker.onmessage = (e) => (e.data.hex ? resolve(e.data.hex) : reject(new Error(e.data.error)));
+          worker.onerror = () => reject(new Error('hash worker failed'));
+          worker.postMessage(blob);
+        }).finally(() => {
+          worker?.terminate();
+          URL.revokeObjectURL(url);
+        });
+      }
+
       async function sha256OfBlob(blob) {
+        try {
+          return await sha256InWorker(blob);
+        } catch (err) {
+          console.warn('Hashing on the page thread:', err);
+        }
         const hash = createSha256();
         for (let off = 0; off < blob.size; off += 4194304) {
           hash.update(new Uint8Array(await blob.slice(off, off + 4194304).arrayBuffer()));
@@ -4809,6 +4843,7 @@ onmessage = async (e) => {
         /* Trailing silence lets the processors flush their latency instead of dropping the tail */
         const clipBuf = offCtx.createBuffer(clip.length, inFrames + Math.ceil(maxLead * speed), sr);
         for (let ch = 0; ch < clip.length; ch++) clipBuf.copyToChannel(clip[ch], ch);
+        clip = segment.channels = null; /* the buffer holds the audio now: free the copies before rendering */
         const src = offCtx.createBufferSource();
         src.buffer = clipBuf;
         src.playbackRate.value = speed;
@@ -4887,8 +4922,8 @@ onmessage = async (e) => {
           [L, R] = runWorkletProcessorOffline(DENOISE_WORKLET_CODE, 'spectral-denoiser', [L, R], sr, { denoise: d });
         }
         const lead = (wantDenoise ? DENOISE_LATENCY_SAMPLES : 0) + (pitchConnected ? PITCH_LATENCY_SAMPLES : 0);
-        L = L.slice(lead, lead + outFrames);
-        R = R.slice(lead, lead + outFrames);
+        L = L.subarray(lead, lead + outFrames); /* a view, not a second copy */
+        R = R.subarray(lead, lead + outFrames);
 
         let peak = 0;
         for (let i = 0; i < L.length; i++) peak = Math.max(peak, Math.abs(L[i]), Math.abs(R[i]));
@@ -5350,6 +5385,7 @@ onmessage = async (e) => {
         }
         clearTimeout(state.specFetchTimer);
         clearTimeout(state.fftDebounceTimer);
+        state.scrubTime = null;
         state.localWavRenderToken++;
         state.inMemRenderToken++;
         setSpecPreview(false);
@@ -5770,7 +5806,11 @@ onmessage = async (e) => {
           state.lastLiveSpeechMs = nowMs;
         }
         state.colorDirty = true;
-        paintSpectrogramFromCache();
+        /* a few new columns do not need the whole picture redrawn on every frame */
+        if (nowMs - (state.lastLivePaintMs || 0) >= 75) {
+          state.lastLivePaintMs = nowMs;
+          paintSpectrogramFromCache();
+        }
       }
 
       function sampleSpectrogramDbAt(tSec, freqHz) {
@@ -6692,7 +6732,7 @@ onmessage = async (e) => {
       }, { passive: false });
 
       (function bindScrubber() {
-        const seekFromEvent = (e) => {
+        const seekFromEvent = (e, dragging = false) => {
           const rect = els.scrubber.getBoundingClientRect();
           const norm = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
           const targetT = norm * state.duration;
@@ -6712,7 +6752,11 @@ onmessage = async (e) => {
             state.fftDirty = true;
             state.colorDirty = true;
           }
-          if (state.isPlaying) {
+          if (state.isPlaying && dragging) {
+            /* restarting on every movement chops the sound: seek once, on release */
+            state.scrubTime = targetT;
+            updateTimeUI();
+          } else if (state.isPlaying) {
             startPlayback(targetT);
           } else {
             state.currentTime = targetT;
@@ -6722,13 +6766,23 @@ onmessage = async (e) => {
             updateTimeUI();
           }
         };
+        els.scrubber.addEventListener('lostpointercapture', () => {
+          const target = state.scrubTime;
+          if (target == null) return;
+          state.scrubTime = null;
+          if (state.isPlaying) startPlayback(target);
+          else {
+            state.currentTime = target;
+            updateTimeUI();
+          }
+        });
         els.scrubber.addEventListener('pointerdown', (e) => {
           e.preventDefault();
           els.scrubber.setPointerCapture(e.pointerId);
           seekFromEvent(e);
         });
         els.scrubber.addEventListener('pointermove', (e) => {
-          if (els.scrubber.hasPointerCapture(e.pointerId)) seekFromEvent(e);
+          if (els.scrubber.hasPointerCapture(e.pointerId)) seekFromEvent(e, true);
         });
         els.scrubber.addEventListener('wheel', (e) => {
           e.preventDefault();
@@ -7890,7 +7944,7 @@ onmessage = async (e) => {
       }
 
       function updateTimeUI() {
-        const t = getLiveCurrentTime();
+        const t = state.scrubTime ?? getLiveCurrentTime(); /* while dragging, show where the finger is */
         els.timeDisplay.textContent = formatTimecode(t);
         const pct = Math.max(0, Math.min(100, (t / Math.max(0.001, state.duration)) * 100));
         els.scrubberFill.style.width = `${pct}%`;
@@ -7957,15 +8011,20 @@ onmessage = async (e) => {
         }
         state.prevPlayheadT = liveT;
 
-        if (state.isStreamMode && !state.serverSpecUrl && !state.streamWavMeta) {
-          if (state.isPlaying) captureLivePlayheadColumn();
+        if (state.isStreamMode && !state.serverSpecUrl && !state.streamWavMeta && state.isPlaying) {
+          captureLivePlayheadColumn();
         } else {
           renderSpectrogramIfNeeded(false);
         }
 
-        if (!state.eqActive && !state.playlistOpen && !state.shortcutsOpen) drawOverlay();
         if (state.isPlaying) updateTimeUI();
-        updateStereoMeters();
+        /* with nothing moving and no pointer over the picture, ten redraws a second are enough */
+        const now = performance.now();
+        if (state.isPlaying || state.draftRect || state.hoverPt || now - (state.lastIdleDrawMs || 0) >= 100) {
+          state.lastIdleDrawMs = now;
+          if (!state.eqActive && !state.playlistOpen && !state.shortcutsOpen) drawOverlay();
+          updateStereoMeters();
+        }
         requestAnimationFrame(animate);
       }
 

@@ -1,3 +1,15 @@
+## 2026-12-27 (leaks and bottlenecks)
+- Server: stopping with SIGTERM or closing the terminal now removes temporary files, as Ctrl+C does.
+- Server: converted WAV copies are limited to 4 GB (the two newest are always kept), and a conversion that would not fit on disk is refused.
+- Server: one stall watchdog per decode instead of a new thread for every 64 KB.
+- Server: a spectrogram stream dropped before its first byte now stops ffmpeg at once.
+- Player: dragging the seek bar now seeks once on release, so the sound is not chopped.
+- Player: a track that fails to decode slowly no longer replaces a newer one.
+- Player: source hashing runs in a worker; processed export frees its copies sooner (output is byte-identical).
+- Player: an idle player redraws 10 times a second, and the live map about 13, instead of every frame.
+- Selection by dragging on the spectrogram is unchanged.
+- Added `tests/test_leaks_bottlenecks.py`.
+
 ## 2026-12-26 (scan progress and probe retries)
 - Player: on long views the progress bar no longer reaches 100% and hides when only the preview is done; one bar now covers the preview and the full scan.
 - Server: a file that could not be probed is tried again after 30 s, when it changes, or on rescan, instead of on every request.

@@ -26,10 +26,12 @@ import ipaddress
 import json
 import math
 import mimetypes
+import os
 from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import socket
 from socketserver import ThreadingMixIn
 import ssl
@@ -65,6 +67,7 @@ _WAVE_EXT_GUID_TAIL = b"\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 SPEC_FFT_SIZE = 2048
 FFMPEG_TIMEOUT_BASE = 300       # Seconds, plus the length of the audio, before ffmpeg is stopped
 FAILED_PROBE_TTL = 30           # Seconds before a file that could not be probed is tried again
+TRANSCODE_CACHE_BYTES = 4 << 30  # Converted copies past this are removed, oldest first
 UNKNOWN_CHANNELS = (
     "channel count unknown: ffprobe is missing or could not read this file, so the server will not mix it"
 )
@@ -789,15 +792,29 @@ class _FfmpegSampleSource:
         self.buf_start = 0
         self.eof = False
         self.failed = ""
+        # One watchdog for the whole decode: a long file is thousands of reads
+        self._reading_since: float | None = None
+        self._closed = threading.Event()
+        self._watchdog: threading.Thread | None = None
+
+    def _watch(self) -> None:
+        limit = SPEC_STALL_TIMEOUT
+        while not self._closed.wait(min(1.0, limit / 4)):
+            since = self._reading_since
+            if since is not None and time.monotonic() - since > limit:
+                self.proc.kill()
+                return
 
     def _read_to(self, b: int) -> None:
         while not self.eof and self.buf_start + len(self.buf) // 4 < b:
-            watchdog = threading.Timer(SPEC_STALL_TIMEOUT, self.proc.kill)
-            watchdog.start()
+            if self._watchdog is None:
+                self._watchdog = threading.Thread(target=self._watch, daemon=True)
+                self._watchdog.start()
+            self._reading_since = time.monotonic()
             try:
                 chunk = self.proc.stdout.read(65536)
             finally:
-                watchdog.cancel()
+                self._reading_since = None
             if chunk:
                 self.buf.extend(chunk)
                 continue
@@ -822,6 +839,7 @@ class _FfmpegSampleSource:
         return struct.unpack(f"<{len(raw) // 4}f", raw)
 
     def close(self) -> None:
+        self._closed.set()
         if self.proc.poll() is None:
             self.proc.kill()
         if self.proc.stdout is not None:
@@ -956,6 +974,7 @@ def prepare_server_spectrogram_stream(
     def _generate():
         batch = bytearray()
         try:
+            yield b""  # primed below, so close() reaches the finally even if nothing is read
             for c in range(cols):
                 if cancel_event.is_set():
                     return
@@ -979,7 +998,9 @@ def prepare_server_spectrogram_stream(
         finally:
             source.close()
 
-    return cols, bins, analysis_sr, t0, t1, _generate()
+    chunks = _generate()
+    next(chunks)
+    return cols, bins, analysis_sr, t0, t1, chunks
 
 
 # =============================================================================
@@ -1187,8 +1208,17 @@ class ResonanceHTTPServer(ThreadingMixIn, HTTPServer):
             partial = self._transcode_dir / f"{key}.partial.wav"
             file_lock = self._transcode_locks.setdefault(key, threading.Lock())
         with file_lock:
-            if not target.exists():
-                timeout = FFMPEG_TIMEOUT_BASE + (self.get_audio_info(file_path)["duration"] or 3600)
+            if target.exists():
+                os.utime(target)  # in use: the last to be removed
+            else:
+                info = self.get_audio_info(file_path)
+                seconds = info["duration"] or 3600
+                estimate = int(seconds * (info["sample_rate"] or 48000) * (info["channels"] or 2) * 3)
+                self._trim_transcodes(estimate)
+                if shutil.disk_usage(self._transcode_dir).free < estimate + (64 << 20):
+                    print(f"[WARN] not enough free disk space to convert {file_path.name}")
+                    return None
+                timeout = FFMPEG_TIMEOUT_BASE + seconds
                 try:
                     res = subprocess.run(
                         [FFMPEG_BIN, "-v", "error", "-y", "-i", str(file_path), "-vn",
@@ -1204,6 +1234,29 @@ class ResonanceHTTPServer(ThreadingMixIn, HTTPServer):
                     return None
                 partial.replace(target)
         return target
+
+    def _trim_transcodes(self, incoming: int) -> None:
+        """Remove the oldest converted copies so the new one fits, keeping the newest."""
+        with self._transcode_lock:
+            copies = []
+            for path in self._transcode_dir.glob("*.wav"):
+                if path.name.endswith(".partial.wav"):
+                    continue
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                copies.append((stat.st_mtime_ns, stat.st_size, path))
+            copies.sort()
+            total = sum(size for _, size, _ in copies) + incoming
+            free = shutil.disk_usage(self._transcode_dir).free
+            # the newest may still be streaming to a player that is switching tracks
+            for _, size, path in copies[:-1]:
+                if total <= TRANSCODE_CACHE_BYTES and free >= incoming + (64 << 20):
+                    break
+                path.unlink(missing_ok=True)
+                total -= size
+                free += size
 
     def sha256_for(self, file_path: Path) -> str:
         stat = file_path.stat()
@@ -1963,6 +2016,18 @@ def main() -> None:
     parser.add_argument("--no-deps-prompt", action="store_true",
                         help="Skip interactive prompt for missing optional dependencies.")
     args = parser.parse_args()
+
+    # A kill or a closed terminal must clean up temporary files as Ctrl+C does
+    def _stop(signum, frame):
+        for name in ("SIGTERM", "SIGHUP"):
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), signal.SIG_IGN)
+        raise KeyboardInterrupt
+
+    for name in ("SIGTERM", "SIGHUP"):
+        number = getattr(signal, name, None)
+        if number is not None and signal.getsignal(number) != signal.SIG_IGN:  # respect nohup
+            signal.signal(number, _stop)
 
     audio_dir: Path | None = None
     playlist: list[Path] = []
