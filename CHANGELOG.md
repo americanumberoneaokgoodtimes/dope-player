@@ -1,3 +1,6 @@
+## 2026-12-28 (large MP3 without the server)
+- Player: a large MP3 picked in the page now gets its full spectrogram (it showed only the live map). Its frames are indexed once and decoded about 30 s at a time, and its length comes from the frame count.
+
 ## 2026-12-27 (leaks and bottlenecks)
 - Server: stopping with SIGTERM or closing the terminal now removes temporary files, as Ctrl+C does.
 - Server: converted WAV copies are limited to 4 GB (the two newest are always kept), and a conversion that would not fit on disk is refused.

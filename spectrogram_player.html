@@ -4407,7 +4407,7 @@ onmessage = async (e) => {
           const lane = async (worker) => {
             while (next < cols && !stale() && !failure) {
               const c = next++;
-              const { job, transfer } = makeJob(c);
+              const { job, transfer } = await makeJob(c); /* some sources must decode first */
               const db = await new Promise((resolve, reject) => {
                 const id = ++scanSeq;
                 scanPending.set(id, { resolve, reject });
@@ -4425,7 +4425,7 @@ onmessage = async (e) => {
         }
         let sliceStart = performance.now();
         for (let c = 0; c < cols && !stale(); c++) {
-          const db = await scanJob(makeJob(c).job);
+          const db = await scanJob((await makeJob(c)).job);
           if (db && !stale()) onColumn(c, db);
           if (performance.now() - sliceStart > 14) {
             await new Promise(requestAnimationFrame);
@@ -4435,10 +4435,10 @@ onmessage = async (e) => {
       }
 
       /* Builds one layer of the view: a preview of long columns first, then every frame */
-      async function runScan(cols, t0, t1, sr, jobFor, stale) {
+      async function runScan(cols, t0, t1, sr, jobFor, stale, coarseFirst = true) {
         const cache = beginLayer(cols, t0, t1, sr);
         const bins = activeFftBins;
-        const preview = needsPreview(cols, t0, t1, sr);
+        const preview = coarseFirst && needsPreview(cols, t0, t1, sr);
         setSpecPreview(preview);
         let lastPaint = performance.now();
         const paint = () => {
@@ -4536,6 +4536,137 @@ onmessage = async (e) => {
         await runScan(layerColumns(canvasCols), state.viewT0, state.viewT1, wav.sampleRate,
           (span, starts) => ({ job: { fft: n, file, wav, mode, span, starts } }),
           () => myToken !== state.localWavRenderToken || n !== activeFftSize);
+        if (myToken === state.localWavRenderToken) state.fftDirty = false;
+      }
+
+      /* =========================================================================
+       * A large MP3 opened without the server is too big to decode whole. Its frames
+       * are indexed once, then decoded in short runs as the spectrogram needs them.
+       * ========================================================================= */
+      const MP3_CHUNK_FRAMES = 1148; /* about 30 s at 44.1 kHz */
+      const MP3_LEAD_FRAMES = 10;    /* a frame may borrow bytes from the frames before it */
+      const MP3_CHUNKS_KEPT = 8;
+      const MP3_BITRATES = {
+        1: [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0],
+        2: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+      };
+
+      function mp3Frame(b, p) {
+        if (b[p] !== 0xFF || (b[p + 1] & 0xE0) !== 0xE0 || ((b[p + 1] >> 1) & 3) !== 1) return null;
+        const version = (b[p + 1] >> 3) & 3;
+        const rateIdx = (b[p + 2] >> 2) & 3;
+        if (version === 1 || rateIdx === 3) return null;
+        const mpeg1 = version === 3;
+        const sr = [44100, 48000, 32000][rateIdx] / (mpeg1 ? 1 : version === 2 ? 2 : 4);
+        const bitrate = MP3_BITRATES[mpeg1 ? 1 : 2][b[p + 2] >> 4] * 1000;
+        if (!bitrate) return null;
+        const length = Math.floor(((mpeg1 ? 144 : 72) * bitrate) / sr) + ((b[p + 2] >> 1) & 1);
+        return { sr, length, samples: mpeg1 ? 1152 : 576, mono: (b[p + 3] >> 6) === 3 };
+      }
+
+      /* Where every frame starts, or null when this is not an MP3 */
+      async function indexMp3(file) {
+        let pos = 0;
+        const tag = new Uint8Array(await file.slice(0, 10).arrayBuffer());
+        if (tag[0] === 73 && tag[1] === 68 && tag[2] === 51) {
+          pos = 10 + ((tag[6] << 21) | (tag[7] << 14) | (tag[8] << 7) | tag[9]);
+        }
+        let offsets = new Uint32Array(65536);
+        let count = 0;
+        let first = null;
+        const WINDOW = 4194304;
+        while (pos + 4 <= file.size) {
+          const b = new Uint8Array(await file.slice(pos, pos + WINDOW).arrayBuffer());
+          const last = pos + b.length >= file.size;
+          let p = 0;
+          while (p + 4 <= b.length) {
+            const frame = mp3Frame(b, p);
+            if (!frame || (first && frame.sr !== first.sr)) { p++; continue; }
+            if (!first) {
+              /* one header can occur by chance: the next frame must follow it */
+              if (p + frame.length + 4 <= b.length && !mp3Frame(b, p + frame.length)) { p++; continue; }
+              first = frame;
+              const head = String.fromCharCode(...b.subarray(p, p + Math.min(frame.length, 64)));
+              if (head.includes('Xing') || head.includes('Info')) { p += frame.length; continue; } /* no sound in it */
+            }
+            if (count === offsets.length) {
+              const more = new Uint32Array(count * 2);
+              more.set(offsets);
+              offsets = more;
+            }
+            offsets[count++] = pos + p;
+            p += frame.length;
+          }
+          if (last) break;
+          pos += p;
+          if (!first && pos > 16 * WINDOW) break; /* not an MP3 */
+        }
+        if (!first || count < 2) return null;
+        return {
+          file, offsets: offsets.subarray(0, count), sr: first.sr, samplesPerFrame: first.samples,
+          channels: first.mono ? 1 : 2, duration: (count * first.samples) / first.sr, chunks: new Map(), mode: ''
+        };
+      }
+
+      /* The mono samples of one run of frames, in the current channel mode */
+      function mp3Chunk(mp3, index, mode) {
+        if (mp3.mode !== mode) { mp3.chunks.clear(); mp3.mode = mode; }
+        let chunk = mp3.chunks.get(index);
+        if (chunk) {
+          mp3.chunks.delete(index);
+          mp3.chunks.set(index, chunk); /* most recently used last */
+          return chunk;
+        }
+        chunk = (async () => {
+          const from = index * MP3_CHUNK_FRAMES;
+          const to = Math.min(mp3.offsets.length, from + MP3_CHUNK_FRAMES);
+          const lead = Math.min(MP3_LEAD_FRAMES, from);
+          const end = to < mp3.offsets.length ? mp3.offsets[to] : mp3.file.size;
+          const bytes = await mp3.file.slice(mp3.offsets[from - lead], end).arrayBuffer();
+          const audio = await new OfflineCtxClass(1, 1, mp3.sr).decodeAudioData(bytes);
+          const out = new Float32Array((to - from) * mp3.samplesPerFrame);
+          const left = audio.getChannelData(0);
+          const right = audio.numberOfChannels > 1 ? audio.getChannelData(1) : left;
+          /* aligned from the end: a decoder may drop the first frames it cannot complete */
+          const skip = audio.length - out.length;
+          for (let i = Math.max(0, -skip); i < out.length; i++) {
+            const l = left[i + skip];
+            const r = right[i + skip];
+            out[i] = mode === 'L' ? l : mode === 'R' ? r : mode === 'L-R' ? (l - r) * 0.7 : (l + r) * 0.5;
+          }
+          return out;
+        })();
+        mp3.chunks.set(index, chunk);
+        if (mp3.chunks.size > MP3_CHUNKS_KEPT) mp3.chunks.delete(mp3.chunks.keys().next().value);
+        return chunk;
+      }
+
+      async function mp3Samples(mp3, start, end, mode) {
+        const out = new Float32Array(end - start);
+        const size = MP3_CHUNK_FRAMES * mp3.samplesPerFrame;
+        const total = mp3.offsets.length * mp3.samplesPerFrame;
+        for (let i = Math.floor(start / size); i * size < Math.min(end, total); i++) {
+          const chunk = await mp3Chunk(mp3, i, mode);
+          const a = Math.max(start, i * size);
+          const b = Math.min(end, i * size + chunk.length);
+          if (b > a) out.set(chunk.subarray(a - i * size, b - i * size), a - start);
+        }
+        return out;
+      }
+
+      async function computeLocalMp3ViewportFFTs(canvasCols) {
+        const mp3 = state.streamMp3;
+        if (!mp3 || canvasCols < 2) return;
+        const myToken = ++state.localWavRenderToken;
+        const n = activeFftSize;
+        const mode = currentChannelMode();
+        const stale = () => myToken !== state.localWavRenderToken || state.streamMp3 !== mp3 || n !== activeFftSize;
+        setSpecLoadProgress(0.02);
+        /* no preview pass: it would decode the whole view twice */
+        await runScan(layerColumns(canvasCols), state.viewT0, state.viewT1, mp3.sr, async (span) => {
+          const samples = await mp3Samples(mp3, span[0], span[1], mode);
+          return { job: { fft: n, samples, span: [0, samples.length], starts: null }, transfer: [samples.buffer] };
+        }, stale, false);
         if (myToken === state.localWavRenderToken) state.fftDirty = false;
       }
 
@@ -5431,6 +5562,7 @@ onmessage = async (e) => {
         }
         state.streamFile = null;
         state.streamWavMeta = null;
+        state.streamMp3 = null;
         state.serverSpecUrl = null;
         state.serverExportUrl = null;
         state.serverHashUrl = null;
@@ -6162,6 +6294,13 @@ onmessage = async (e) => {
                 computeLocalWavViewportFFTs(w);
               } else {
                 state.specFetchTimer = setTimeout(() => computeLocalWavViewportFFTs(w), 90);
+              }
+            } else if (state.streamMp3) {
+              clearTimeout(state.specFetchTimer);
+              if (forceImmediate) {
+                computeLocalMp3ViewportFFTs(w);
+              } else {
+                state.specFetchTimer = setTimeout(() => computeLocalMp3ViewportFFTs(w), 90);
               }
             }
           }
@@ -7489,6 +7628,14 @@ onmessage = async (e) => {
             state.streamWavMeta = wavMeta;
             probedDuration = wavMeta.duration;
             probedSr = wavMeta.sampleRate;
+          } else {
+            const mp3 = await indexMp3(opts.fileObj);
+            if (myLoadToken !== state.loadToken) return;
+            if (mp3) {
+              state.streamMp3 = mp3;
+              probedDuration = mp3.duration;
+              probedSr = mp3.sr;
+            }
           }
         }
 
@@ -7529,7 +7676,8 @@ onmessage = async (e) => {
           ? els.streamAudio.duration
           : 0;
 
-        state.duration = Math.max(0.1, mediaDur || probedDuration || 1);
+        /* the frame count is exact; a browser can only estimate the length of a variable-rate MP3 */
+        state.duration = Math.max(0.1, state.streamMp3?.duration || mediaDur || probedDuration || 1);
         state.sampleRate = probedSr;
         state.fftNyquist = probedSr * 0.5;
         state.nyquist = state.fftNyquist;
@@ -7546,10 +7694,10 @@ onmessage = async (e) => {
 
         const sizeMb = opts.size ? Math.round(opts.size / (1024 * 1024)) : (opts.fileObj ? Math.round(opts.fileObj.size / (1024 * 1024)) : 0);
         if (state.duration > INITIAL_VIEW_MAX_SEC) {
-          const modeLabel = state.serverSpecUrl ? 'Server FFT' : (state.streamWavMeta ? 'WAV Slice' : 'Live Map');
+          const modeLabel = state.serverSpecUrl ? 'Server FFT' : (state.streamWavMeta ? 'WAV Slice' : state.streamMp3 ? 'MP3 Slice' : 'Live Map');
           showToast(`Showing first 12m (${sizeMb}MB · ${modeLabel}) — zoom out for full track`);
         } else if (sizeMb >= 64) {
-          const modeLabel = state.serverSpecUrl ? 'Server FFT' : (state.streamWavMeta ? 'WAV Slice' : 'Live Map');
+          const modeLabel = state.serverSpecUrl ? 'Server FFT' : (state.streamWavMeta ? 'WAV Slice' : state.streamMp3 ? 'MP3 Slice' : 'Live Map');
           showToast(`Large File Stream (${sizeMb}MB · ${modeLabel})`);
         }
 
@@ -7557,7 +7705,7 @@ onmessage = async (e) => {
         state.speechDirty = true;
         state.colorDirty = true;
         renderSpectrogramIfNeeded(true);
-        if (!state.serverSpecUrl && !state.streamWavMeta) {
+        if (!state.serverSpecUrl && !state.streamWavMeta && !state.streamMp3) {
           setDataNotice('LIVE MAP ONLY: the spectrogram fills in as the file plays (use the server for a full view)');
         }
 
@@ -8127,7 +8275,7 @@ onmessage = async (e) => {
         }
         state.prevPlayheadT = liveT;
 
-        if (state.isStreamMode && !state.serverSpecUrl && !state.streamWavMeta && state.isPlaying) {
+        if (state.isStreamMode && !state.serverSpecUrl && !state.streamWavMeta && !state.streamMp3 && state.isPlaying) {
           captureLivePlayheadColumn();
         } else {
           renderSpectrogramIfNeeded(false);

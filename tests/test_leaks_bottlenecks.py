@@ -433,6 +433,50 @@ class TestPageWork(unittest.TestCase):
         self.assertEqual(record["source"]["sha256"], hashlib.sha256(blob).hexdigest())
         self.assertEqual(self.page.evaluate("window.workers") - before, 1)
 
+    @unittest.skipIf(FFMPEG is None, "ffmpeg not installed")
+    def test_a_large_mp3_picked_in_the_page_gets_its_whole_spectrogram(self):
+        audio = self.root / "quiet.mp3"
+        # a minute and a half of silence with one tone at 63-66 s
+        subprocess.run(
+            [FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i",
+             "aevalsrc=0.8*sin(2*PI*1000*t)*between(t\\,63\\,66):s=44100:d=90", "-ac", "2", "-b:a", "128k", str(audio)],
+            check=True,
+        )
+        # a huge tag takes it past the size at which the page stops decoding files whole
+        size = 100 << 20
+        tag = b"ID3\x03\x00\x00" + bytes((size >> s) & 0x7F for s in (21, 14, 7, 0))
+        big = self.root / "big.mp3"
+        with big.open("wb") as out:
+            out.write(tag + bytes(size) + audio.read_bytes())
+        self.open()
+        cdp = self.context.new_cdp_session(self.page)
+        root = cdp.send("DOM.getDocument")["root"]["nodeId"]
+        node = cdp.send("DOM.querySelector", {"nodeId": root, "selector": "#audioFileInput"})["nodeId"]
+        cdp.send("DOM.setFileInputFiles", {"nodeId": node, "files": [str(big)]})
+        self.page.wait_for_selector("#badgeRate:not(.hidden)", timeout=60000)
+        self.page.keyboard.press("Space")  # a picked file starts by itself: pause it
+        self.page.wait_for_timeout(4000)
+        self.assertNotIn("LIVE MAP", self.page.locator("#badgeData").text_content())
+        # share of bright pixels in slices of the picture: only the tone's slice lights up
+        lit = self.page.evaluate(
+            """fracs => {
+              const c = document.getElementById('spectrogramCanvas');
+              const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+              return fracs.map((f) => {
+                let n = 0;
+                const x = Math.floor(f * c.width);
+                for (let y = 0; y < c.height; y++) {
+                  const p = (y * c.width + x) * 4;
+                  if (d[p] + d[p + 1] > 150) n++;
+                }
+                return n;
+              });
+            }""",
+            [20 / 90, 62 / 90, 64.5 / 90, 67 / 90],
+        )
+        self.assertGreater(lit[2], 0, "the tone is not drawn although nothing was played there")
+        self.assertEqual([lit[0], lit[1], lit[3]], [0, 0, 0], "the tone is drawn at the wrong time")
+
     def test_a_slow_failing_load_does_not_replace_the_newer_track(self):
         # the first track's two decoders wait for the second track, then both fail
         self.open(

@@ -51,7 +51,7 @@ Each WAV export is saved with a `.json` file recording the source name and SHA-2
 ## Limits
 
 - Files over 96 MB, or over 512 MB once decoded, play as a stream.
-- Without the server, a large **compressed** file shows only a live map that fills in as it plays. Large WAV and AIFF files get a full spectrogram.
+- Without the server, large WAV, AIFF and MP3 files get a full spectrogram. Other large **compressed** files (M4A, FLAC, OGG, ...) show only a live map that fills in as it plays.
 - With more than two channels, L+R is an equal mix of all of them, and the channel badge (key M) also steps through channel 3 and up.
 - EXP ORIG on a compressed file needs the server, which decodes it (not the original compressed bytes).
 - A very long processed selection is rendered by the server with slightly different band filters and no denoise; the `.json` file says so.
