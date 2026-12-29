@@ -477,6 +477,47 @@ class TestPageWork(unittest.TestCase):
         self.assertGreater(lit[2], 0, "the tone is not drawn although nothing was played there")
         self.assertEqual([lit[0], lit[1], lit[3]], [0, 0, 0], "the tone is drawn at the wrong time")
 
+    @unittest.skipIf(FFMPEG is None, "ffmpeg not installed")
+    def test_a_large_mp3_redraws_on_channel_mode_change(self):
+        audio = self.root / "left_only.mp3"
+        # Left has a tone at 15-18 s, Right is silent
+        subprocess.run(
+            [FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i",
+             "aevalsrc=0.8*sin(2*PI*1000*t)*between(t\\,15\\,18)|0:s=44100:d=30", "-ac", "2", "-b:a", "128k", str(audio)],
+            check=True,
+        )
+        size = 100 << 20
+        tag = b"ID3\x03\x00\x00" + bytes((size >> s) & 0x7F for s in (21, 14, 7, 0))
+        big = self.root / "big_lr.mp3"
+        with big.open("wb") as out:
+            out.write(tag + bytes(size) + audio.read_bytes())
+        self.open()
+        cdp = self.context.new_cdp_session(self.page)
+        root = cdp.send("DOM.getDocument")["root"]["nodeId"]
+        node = cdp.send("DOM.querySelector", {"nodeId": root, "selector": "#audioFileInput"})["nodeId"]
+        cdp.send("DOM.setFileInputFiles", {"nodeId": node, "files": [str(big)]})
+        self.page.wait_for_selector("#badgeRate:not(.hidden)", timeout=60000)
+        self.page.keyboard.press("Space")
+        self.page.wait_for_timeout(3000)
+        lit_at_16s = """() => {
+          const c = document.getElementById('spectrogramCanvas');
+          const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+          let n = 0;
+          const x = Math.floor((16.5 / 30) * c.width);
+          for (let y = 0; y < c.height; y++) {
+            const p = (y * c.width + x) * 4;
+            if (d[p] + d[p + 1] > 150) n++;
+          }
+          return n;
+        }"""
+        self.assertGreater(self.page.evaluate(lit_at_16s), 0)
+        # Cycle L+R -> L -> R
+        self.page.click("#badgeChannel")
+        self.page.click("#badgeChannel")
+        self.assertEqual(self.page.locator("#badgeChannel").text_content().strip(), "CH:R")
+        self.page.wait_for_timeout(3000)
+        self.assertEqual(self.page.evaluate(lit_at_16s), 0, "the silent right channel still shows the left tone")
+
     def test_a_slow_failing_load_does_not_replace_the_newer_track(self):
         # the first track's two decoders wait for the second track, then both fail
         self.open(

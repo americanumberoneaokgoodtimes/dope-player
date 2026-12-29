@@ -1,3 +1,7 @@
+## 2026-12-29 (MP3 channel-mode spectrogram redraw)
+- Player: cycling the channel mode (`L+R`, `L`, `R`, `L-R`) on a large local MP3 now redraws the spectrogram for the selected channel instead of keeping the previous channel's picture.
+- Added `test_a_large_mp3_redraws_on_channel_mode_change` in `tests/test_leaks_bottlenecks.py`.
+
 ## 2026-12-28 (large MP3 without the server)
 - Player: a large MP3 picked in the page now gets its full spectrogram (it showed only the live map). Its frames are indexed once and decoded about 30 s at a time, and its length comes from the frame count.
 

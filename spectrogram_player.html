@@ -5466,7 +5466,7 @@ onmessage = async (e) => {
           state.speechDirty = true;
           state.colorDirty = true;
           renderSpectrogramIfNeeded(true);
-        } else if (state.isStreamMode && (state.serverSpecUrl || state.streamWavMeta)) {
+        } else if (state.isStreamMode && (state.serverSpecUrl || state.streamWavMeta || state.streamMp3)) {
           state.prevSpecLayer = null;
           state.overviewSpecLayer = null;
           state.fftDirty = true;
